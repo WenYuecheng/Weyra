@@ -19,7 +19,6 @@
 !/benchmarks/
 
 /benchmarks/*
-!/benchmarks/README.md
 !/benchmarks/polyglot/
 /benchmarks/polyglot/*
 !/benchmarks/polyglot/policy.py
@@ -39,6 +38,10 @@
 !/.github/workflows/ci.yml
 /docs/*
 !/docs/skill-evolution.md
+!/docs/figures/
+/docs/figures/*
+!/docs/figures/skill-retention.png
+!/docs/figures/polyglot-final.png
 !/docs/screenshots/
 /docs/screenshots/*
 !/docs/screenshots/*.png

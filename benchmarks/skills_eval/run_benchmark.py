@@ -1,12 +1,12 @@
-"""DeepSeek 官方实网多域技能基准与在线有界演进评测 (18 题 × 3 组配对消融 + 实时演进实验)。
+"""多域技能基准与在线有界演进评测 (18 题 × 3 组配对消融 + 实时演进实验)。
 
 【评测设计与论文/框架依据】
 1. SkillsBench (arXiv:2602.12670) & SOPBench (EMNLP 2026):
    - 构建 3 个企业后端运维与交付合规域（Audit Ledger / Incident Triage / Release Manifest）共 18 项确定性任务；
-   - 对比 `No-Skill (1x)`、`Matched-Budget Retry (2x)` 与 `Weyra Skill (1x)`，采用零 LLM Judge 调用的确定性校验判分。
+   - 对比 `No-Skill (1x)`、`No-Skill Retry (2x)` 与 `Weyra Skill (1x)`，采用零 LLM Judge 调用的确定性校验判分。
 2. DeepSeek Harness + Pi (`agentskills.io`) + Hermes Agent 技能标准接口:
    - 在 `Weyra Skill (1x)` 中通过 `<available_skills>` 摘要索引并发暴露 3 项业务技能 + 1 项干扰技能 `prose-style-guide`，且 User Prompt 不提及技能名；
-   - 测试模型基于渐进式披露自动选择 `skill` 工具与盲选准确率（零干扰误触发）。
+   - 测试模型基于渐进式披露自动选择 `skill` 工具与盲选准确率及干扰技能误触发次数。
 3. Microsoft SkillOpt (NeurIPS 2026 Spotlight, arXiv:2605.23904) + SkillDiff (arXiv:2611.25534):
    - 实测 3 项实时演进协议：(a) SkillDiff `**[FOCUS]**` 专家条款保护校验与 `rejected_edits.jsonl` 持久化；
      (b) 2 个独立验证样本驱动的 `SkillOpt` 有界补丁晋升（`1.0.0 -> 1.0.1`，确定性门禁 `0` Judge 调用）；
@@ -913,20 +913,20 @@ async def main_async() -> dict:
     pe = evo_suite["patch_evolution"]
     ge = evo_suite["null_baseline_create"]
     md_lines = [
-        f"# DeepSeek (`{model.model_id}`) 多域技能路由、TTS 对比与在线演进评测报告",
+        f"# 多域技能路由、重试对照与在线演进评测（`{model.model_id}`）",
         "",
-        f"- **评测端点与模型**：`https://api.deepseek.com` / `{model.model_id}`（严禁 fallback）",
-        "- **评测规模**：3 个业务域 × 6 题 = **18 项任务 × 3 组配对（共 54 次完整任务运行）** + 在线演进协议实测",
-        f"- **总调用统计**：{budget.calls} 次模型请求 ｜ {budget.total_tokens:,} tokens ｜ Weyra 高峰期 ceiling 记账 **¥{budget.total_cost_cny:.4f}**",
+        f"- **评测路由与模型**：`{model.provider_id}` / `{model.model_id}`（固定主路由）",
+        "- **评测规模**：3 个业务域 × 6 题 = **18 项任务 × 3 组配对（共 54 次计划任务运行）** + 在线演进协议实测",
+        f"- **总调用统计**：{budget.calls} 次模型请求 ｜ {budget.total_tokens:,} tokens ｜ 运行账本费用 **¥{budget.total_cost_cny:.4f}**",
         "- **独立裁判 API 消耗**：0 次（全确定性可执行断言判分）",
         "",
         "## 一、18 题三域配对任务消融结果（`<available_skills>` 盲选披露）",
         "",
-        "| 实验组 | 对标论文/框架 | 通过率 | 洁净轨迹数 | 目标技能激活 / 干扰误触发 | 总 Calls | 总 Tokens | 账本费用 (CNY) |",
+        "| 实验组 | 执行协议 | 通过率 | 洁净轨迹数 | 目标技能激活 / 干扰误触发 | 总 Calls | 总 Tokens | 账本费用 (CNY) |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        f"| Arm A: No-Skill (1x) | SkillsBench (`arXiv:2602.12670`) | {arm_a['passed']}/{arm_a['total']} ({arm_a['pass_rate']:.1%}) | {arm_a['clean_runs']}/{arm_a['total']} | — | {arm_a['calls']} | {arm_a['tokens']:,} | ¥{Decimal(arm_a['cost_cny']):.4f} |",
-        f"| Arm B: Matched-Budget Retry (2x) | Test-Time Retry | {arm_b['passed']}/{arm_b['total']} ({arm_b['pass_rate']:.1%}) | {arm_b['clean_runs']}/{arm_b['total']} | — | {arm_b['calls']} | {arm_b['tokens']:,} | ¥{Decimal(arm_b['cost_cny']):.4f} |",
-        f"| Arm C: Weyra Skill (1x) | DSH + Pi + Hermes `<available_skills>` | **{arm_c['passed']}/{arm_c['total']} ({arm_c['pass_rate']:.1%})** | **{arm_c['clean_runs']}/{arm_c['total']}** | **{arm_c['routing']['target_activated']}/{arm_c['total']}** / {arm_c['routing']['distractor_activated']} | {arm_c['calls']} | {arm_c['tokens']:,} | **¥{Decimal(arm_c['cost_cny']):.4f}** |",
+        f"| Arm A: No-Skill (1x) | 单轮任务 | {arm_a['passed']}/{arm_a['total']} ({arm_a['pass_rate']:.1%}) | {arm_a['clean_runs']}/{arm_a['total']} | — | {arm_a['calls']} | {arm_a['tokens']:,} | ¥{Decimal(arm_a['cost_cny']):.4f} |",
+        f"| Arm B: No-Skill Retry (2x) | 失败后追加一次带诊断的尝试 | {arm_b['passed']}/{arm_b['total']} ({arm_b['pass_rate']:.1%}) | {arm_b['clean_runs']}/{arm_b['total']} | — | {arm_b['calls']} | {arm_b['tokens']:,} | ¥{Decimal(arm_b['cost_cny']):.4f} |",
+        f"| Arm C: Weyra Skill (1x) | 单轮任务与技能目录提示 | **{arm_c['passed']}/{arm_c['total']} ({arm_c['pass_rate']:.1%})** | **{arm_c['clean_runs']}/{arm_c['total']}** | **{arm_c['routing']['target_activated']}/{arm_c['total']}** / {arm_c['routing']['distractor_activated']} | {arm_c['calls']} | {arm_c['tokens']:,} | **¥{Decimal(arm_c['cost_cny']):.4f}** |",
         "",
         "### 分域表现（Audit Ledger / Incident Triage / Release Manifest）",
         "",
@@ -942,7 +942,7 @@ async def main_async() -> dict:
         "### 配对统计检验（精确 McNemar 与 2,000 次 Bootstrap 95% CI）",
         "",
         f"- **Weyra Skill (1x) vs No-Skill (1x)**：**{s_ca['delta_pp']:+.2f}pp**（{s_ca['wins']} 胜 {s_ca['losses']} 负 {s_ca['ties']} 平），精确双侧 McNemar `p = {s_ca['exact_two_sided_mcnemar_p']}`，Bootstrap 95% CI `{s_ca['bootstrap_95_ci_pp']}pp`。",
-        f"- **Weyra Skill (1x) vs Matched-Budget Retry (2x)**：**{s_cb['delta_pp']:+.2f}pp**（{s_cb['wins']} 胜 {s_cb['losses']} 负 {s_cb['ties']} 平），精确双侧 McNemar `p = {s_cb['exact_two_sided_mcnemar_p']}`，Bootstrap 95% CI `{s_cb['bootstrap_95_ci_pp']}pp`。",
+        f"- **Weyra Skill (1x) vs No-Skill Retry (2x)**：**{s_cb['delta_pp']:+.2f}pp**（{s_cb['wins']} 胜 {s_cb['losses']} 负 {s_cb['ties']} 平），精确双侧 McNemar `p = {s_cb['exact_two_sided_mcnemar_p']}`，Bootstrap 95% CI `{s_cb['bootstrap_95_ci_pp']}pp`。",
         "",
         "## 二、在线有界技能演进与护栏实测（2 独立验证样本，0 Judge 调用）",
         "",
