@@ -963,6 +963,7 @@ class WeyraAppService:
         统一接入层命令派发网关，保证 CLI 与 TUI 语义完全一致。
 
         【执行规则】
+        - 行首用户技能走跟进队列，保留原始任务文本；
         - /cancel: 取消当前活跃轮次；
         - /steer, /followup: 路由至 submit() 的抢占引导与排队逻辑；
         - /sessions, /new, /models, /usage, /quit: 服务层专属会话与运行时元数据查询；
@@ -976,18 +977,21 @@ class WeyraAppService:
         Returns:
             CommandResult: 标准化执行结果结构体。
         """
-        from .session_commands import run_session_command
+        from .session_commands import is_leading_skill_invocation, run_session_command
 
         if self.lifecycle != "ready" or self.agent is None:
             return CommandResult(False, "closed", "Service is not ready")
         try:
-            parts = shlex.split(line)
-        except ValueError:
-            return CommandResult(False, "invalid_input", "Unclosed quote in command")
-        if not parts or not parts[0].startswith("/"):
-            return CommandResult(False, "invalid_input", "Commands must begin with '/'")
-        name, args = parts[0], parts[1:]
-        try:
+            if is_leading_skill_invocation(self.agent, line):
+                receipt = await self.submit(line, mode="followup", client_request_id=client_request_id)
+                return CommandResult(receipt.accepted, "skill_submitted", receipt.message, receipt.to_dict())
+            try:
+                parts = shlex.split(line)
+            except ValueError:
+                return CommandResult(False, "invalid_input", "Unclosed quote in command")
+            if not parts or not parts[0].startswith("/"):
+                return CommandResult(False, "invalid_input", "Commands must begin with '/'")
+            name, args = parts[0], parts[1:]
             if name == "/cancel":
                 return await self.cancel_turn()
             if name in {"/steer", "/followup"}:

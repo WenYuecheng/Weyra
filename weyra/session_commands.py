@@ -32,6 +32,29 @@ import re
 import shlex
 from decimal import Decimal
 
+from .skills import SKILL_GESTURE_RE
+
+
+_BUILTIN_SLASH_COMMANDS = frozenset({
+    "/branch", "/budget", "/cancel", "/clear", "/compact", "/cost", "/exit",
+    "/followup", "/fork", "/goal", "/help", "/mcp", "/mcp-trust", "/memory",
+    "/models", "/new", "/plan", "/quit", "/refresh", "/routes", "/session",
+    "/sessions", "/skill-history", "/skill-rollback", "/skills", "/steer",
+    "/tree", "/usage",
+})
+
+
+def is_leading_skill_invocation(agent, text: str) -> bool:
+    """Recognize user-invocable skills in command position, after reserving built-ins."""
+    match = SKILL_GESTURE_RE.match(text)
+    if match is None or match[0] in _BUILTIN_SLASH_COMMANDS:
+        return False
+    skills = getattr(agent, "skills", None)
+    if skills is None:
+        return False
+    skill = skills.capture_catalog().get(match[2])
+    return skill is not None and skill.user_invocable
+
 
 def budget_summary(budget):
     """提取高精度金融级预算消耗与未决成本摘要。

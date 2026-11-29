@@ -63,13 +63,13 @@ flowchart TD
 
 默认按 `.weyra/skills` → `.agents/skills` → `~/.weyra/skills` → `~/.agents/skills` → 项目旧目录 `skills` 解析优先级。传入 `skill_dirs` 时，该列表占用用户目录的位置。扫描支持类别子目录，并在同一根目录内报告重名。正文以 `SKILL.md` 和受支持的 frontmatter 字段组织。Weyra 采用 Agent Skills 的目录格式与渐进披露惯例，并参考 DeepSeek Harness 的调用协议以及 Pi、Hermes 的目录和资源设计。 [发现源码](../weyra/skills.py) · [Agent Skills 规范](https://agentskills.io/specification) · [DeepSeek Harness 技能工具](https://github.com/deepseek-ai/deepseek-harness/tree/ce7073d51254c26cd63b22a60835b8f948deb447/packages/skill/tool-skill) · [Pi 技能](https://github.com/earendil-works/pi/blob/4270522473e677ddba7b093caa0064a3df51d459/packages/coding-agent/docs/skills.md) · [Hermes 技能工具](https://github.com/NousResearch/hermes-agent/blob/590af66a58c2b3eb3c5edd1dcfefa09c625ae18a/tools/skills_tool.py)
 
-工作区资源刷新通过带版本的消息发布完整可见摘要。常规轮次的技能准备另有任务候选提示，模型可见技能超过 8 个时用 BM25 取至多 5 个匹配项。模型发起 `skill(name)` 后加载正文，资源可经 `skill(name, file_path=…)` 或已加载快照上的 `skill_resource` 读取，读取时校验目录、符号链接与 SHA-256 指纹。运行时在任务正文中识别空白边界内的 `/<skill-name>` 并注入技能正文。交互式 CLI 与 TUI 将行首斜杠交给命令解析，在正文内使用手势即可。`disable-model-invocation` 与 `user-invocable` 控制各自的调用入口。 [资源刷新](../weyra/coding/resources.py) · [轮次准备](../weyra/coding/lifecycle.py) · [工具注册](../weyra/coding/agent.py)
+工作区资源刷新通过带版本的消息发布完整可见摘要。常规轮次的技能准备另有任务候选提示，模型可见技能超过 8 个时用 BM25 取至多 5 个匹配项。模型发起 `skill(name)` 后加载正文，资源可经 `skill(name, file_path=…)` 或已加载快照上的 `skill_resource` 读取，读取时校验目录、符号链接与 SHA-256 指纹。运行时在任务正文中识别空白边界内的 `/<skill-name>` 并注入技能正文。交互式 CLI 与 TUI 支持行首技能调用，内置命令优先。运行中的会话将行首技能任务排进后续轮次，届时按任务加载技能。`disable-model-invocation` 与 `user-invocable` 控制各自的调用入口。 [命令与技能分流](../weyra/session_commands.py) · [资源刷新](../weyra/coding/resources.py) · [轮次准备](../weyra/coding/lifecycle.py) · [工具注册](../weyra/coding/agent.py)
 
 ### 有界编辑、专家条款与发布
 
 当演进启用且会话具备编辑权限，后续输入与上一轮交互形成反馈窗口，记录实际用到的技能及工具失败摘要。维护模型接收现行正文、内容哈希、`edit_budget`、`focus_items` 和近期被拒编辑。操作使用 `append`、`insert_after`、`replace`、`delete`，可用 `constant`、`linear`、`cosine` 或 `autonomous` 调整每次允许的编辑条数。现有技能的后台候选在验证之前须通过专家条款文本保留检查，标注根据提供的模型先验文本计算词法覆盖，可用 `annotate_skilldiff()` 写入 `**[FOCUS]**`。 [后台协调](../weyra/online_skill_evolution.py) · [存储与保护](../weyra/skill_evolution.py) · [SkillOpt](https://doi.org/10.48550/arXiv.2605.23904) · [SkillDiff](https://arxiv.org/abs/2611.25534)
 
-验证在独立临时工作区以受限工具重跑同一清单。当前版是更新的参照，新建技能用无技能分支作参照。固定产物可按文本、JSON 内容或 JSON 子集验证，同时检查输入保护、产物路径、轮次完成与技能加载。确定性用例直接评分。需要主观评分时通过显式 `skill_judge` 路由提交匿名 A/B 与 B/A，结论不一致的用例弃权。执行结果缓存按技能、资源、用例和路由配置计算指纹。候选进入发布时再次检查正文和资源快照，写入版本与审计记录。 [验证器与缓存](../weyra/skill_judge.py) · [分数准入](../weyra/skillopt_vendor/gate.py) · [换序评审研究](https://doi.org/10.48550/arXiv.2306.05685)
+验证在独立临时工作区以受限工具重跑同一清单。当前版是更新的参照，新建技能用无技能分支作参照。固定产物可按文本、JSON 内容或 JSON 子集验证，同时检查输入保护、产物路径、轮次完成与技能加载。确定性用例直接评分。需要主观评分时通过显式 `skill_judge` 路由提交匿名 A/B 与 B/A，结论不一致的用例弃权。可复用的验收结果按技能、资源、用例和路由配置计算缓存指纹。执行异常记录在当次验证报告中，并暂停晋升。下一次验证重跑异常用例，复用已完成的验收结果。候选进入发布时再次检查正文和资源快照，写入版本与审计记录。 [验证器与缓存](../weyra/skill_judge.py) · [分数准入](../weyra/skillopt_vendor/gate.py) · [换序评审研究](https://doi.org/10.48550/arXiv.2306.05685)
 
 Weyra 的集成工作集中在从任务事件提取证据、固定候选身份、在共同预算下验证，以及保证落盘后的版本可恢复。发布先记录 `prepared` 再原子替换文件。启动时按现存内容指纹修复确认已发布的记录，或将中断与冲突写成明确状态。回滚读取归档正文并以新版本发布。`audit_session_db()` 通过 SQLite `mode=ro` 输出目录暴露、按任务召回、激活及显式调用，并统计工具错误、编辑后的检查信号和未闭合操作。审计对执行行为计数，任务质量由独立测试或产物断言判定。 [发布与恢复](../weyra/skill_evolution.py) · [只读审计](../weyra/trace_audit.py) · [第三方版本与许可证](../THIRD_PARTY_NOTICES.md)
 
@@ -112,7 +112,7 @@ Weyra 的集成工作集中在从任务事件提取证据、固定候选身份�
 
 ## 运行与复现
 
-下列技能示例放在 `.weyra/skills/report-writing/SKILL.md`，可在交互输入中写 `请用 /report-writing 写一份日报`，也可执行 `weyra --project . '/report-writing 写一份日报'`。普通技能使用与后台自动维护分别配置。
+下列技能示例放在 `.weyra/skills/report-writing/SKILL.md`，可在交互输入中写 `/report-writing 写一份日报`，也可执行 `weyra --project . '/report-writing 写一份日报'`。普通技能使用与后台自动维护分别配置。
 
 ```markdown
 ---

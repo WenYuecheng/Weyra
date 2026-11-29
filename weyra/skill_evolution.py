@@ -961,6 +961,10 @@ class EvolutionStore:
                     return self._reject(name, event_id, "Validation failed: " + type(error).__name__)
                 if not scores.get("approved"):
                     reason_rej = scores.get("reason", "Validation gate rejected candidate")
+                    res = self._reject(name, event_id, reason_rej)
+                    res.update(validation_report=scores, validation_report_ref=str(report_path))
+                    if scores.get("execution_failed"):
+                        return res
                     failed_cases = [
                         row.get("id")
                         for row in scores.get("per_case", ())
@@ -980,8 +984,6 @@ class EvolutionStore:
                             "skill_version": target.version,
                         },
                     )
-                    res = self._reject(name, event_id, reason_rej)
-                    res.update(validation_report=scores, validation_report_ref=str(report_path))
                     return res
                 if self.skills.load(name).resources != target.resources:
                     return self._reject(name, event_id, "Resource drift during validation")

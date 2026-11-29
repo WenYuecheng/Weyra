@@ -380,6 +380,10 @@ class WeyraTUIApp(App[None]):
             # 委托至服务层执行命令
             req_id = f"cmd_{new_id()}"
             res = await self.service.execute_command(line, client_request_id=req_id)
+            if res.ok and res.code == "skill_submitted":
+                self.chat_view.add_user_message(line)
+                self.editor_area.on_submission_finished(success=True, is_command=False, submitted_text=line)
+                return True
             if res.ok:
                 self.ui_state.apply_snapshot(await self.service.get_snapshot())
                 self.status_bar.update_status(self.ui_state)

@@ -82,7 +82,7 @@ weyra --project . --ui tui
 weyra "阅读项目并总结核心执行链路" --project .
 ```
 
-将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在任务正文里写 `请用 /report-writing 总结本次检查`，即可显式加载技能。自动维护按项目启用，使用固定验证集和具备编辑权限的会话。配置及技能目录示例见[运行与复现](docs/skill-evolution.md#运行与复现)、[路由模板](weyra.example.toml)和[环境变量模板](.env.example)。
+将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护按项目启用，使用固定验证集和具备编辑权限的会话。配置及技能目录示例见[运行与复现](docs/skill-evolution.md#运行与复现)、[路由模板](weyra.example.toml)和[环境变量模板](.env.example)。
 
 | 常用操作 | 入口 |
 | --- | --- |

@@ -31,7 +31,7 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 from .agent import Agent
-from .session_commands import run_session_command, session_path
+from .session_commands import is_leading_skill_invocation, run_session_command, session_path
 from .config import load_config
 from .contracts import ModelInfo, ModelResponse, ToolCall, Usage
 from .model_runtime import ModelError, ModelRuntime, ProviderRegistry, ScriptedProvider
@@ -193,7 +193,7 @@ async def interactive(agent, inputs, display=None):
     遵循 Pi Agent 双队列调度范式：
     1. 当存在活跃轮次时，非斜杠输入自动转为 `agent.steer(line)` 抢占式干预；
     2. 当系统处于空闲时，新输入触发全新单轮推理；
-    3. 支持 `/followup` 触发后台队列跟进轮次。
+    3. `/followup` 和忙碌时提交的技能任务按顺序进入跟进轮次。
     """
     active = None
     status = 0
@@ -221,13 +221,17 @@ async def interactive(agent, inputs, display=None):
         if not line.strip():
             continue
         try:
-            if line.startswith("/"):
+            skill_invocation = is_leading_skill_invocation(agent, line)
+            if line.startswith("/") and not skill_invocation:
                 await command(agent, line)
                 if line.startswith("/followup ") and (active is None or active.done()):
                     active = asyncio.create_task(turn(None, queued=True))
                     await asyncio.sleep(0)
             elif active and not active.done():
-                agent.steer(line)
+                if skill_invocation:
+                    agent.follow_up(line)
+                else:
+                    agent.steer(line)
             else:
                 if active:
                     await active

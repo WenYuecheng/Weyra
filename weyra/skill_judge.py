@@ -31,7 +31,7 @@ import tempfile
 
 from .contracts import Message, PreparedRequest
 from .frontmatter import reject_symlinks
-from .runtime_state import RunContext
+from .runtime_state import BudgetExceeded, RunContext
 from .skillopt_vendor.gate import GateMetric, evaluate_gate
 from .skillopt_vendor.types import RolloutResult
 
@@ -280,6 +280,7 @@ class SkillValidationGate:
         old_hard_failures = 0
         cand_hard_failures = 0
         used_judge = False
+        execution_failed = False
 
         default_rubric = str(self.manifest.get("rubric", "")).strip()
         for case in self.cases:
@@ -288,20 +289,22 @@ class SkillValidationGate:
             for arm, snap in (("old", old), ("candidate", candidate)):
                 key = _cache_key(self.runtime, snap, effective_case)
                 cached = entries.get(key)
-                if isinstance(cached, dict) and all(
-                    k in cached for k in ("passed", "hard_failures", "final", "artifacts")
+                if (
+                    isinstance(cached, dict)
+                    and "error" not in cached
+                    and all(k in cached for k in ("passed", "hard_failures", "final", "artifacts"))
                 ):
                     result = cached
                     cache_stats["hits"] += 1
                 else:
                     cache_stats["misses"] += 1
+                    entries.pop(key, None)
                     try:
                         result = await self._execute_case(snap, effective_case, context=context)
+                    except BudgetExceeded:
+                        raise
                     except Exception as exc:
-                        from .core.state import BudgetExceeded
-
-                        if isinstance(exc, BudgetExceeded):
-                            raise
+                        execution_failed = True
                         result = {
                             "final": "",
                             "artifacts": {},
@@ -310,7 +313,8 @@ class SkillValidationGate:
                             "passed": False,
                             "error": type(exc).__name__,
                         }
-                    entries[key] = result
+                    else:
+                        entries[key] = result
                 arm_results[arm] = result
 
             old_res = arm_results["old"]
@@ -388,7 +392,9 @@ class SkillValidationGate:
             for row in per_case
         )
         hard_regression = cand_hard_failures > old_hard_failures or per_case_hard_regression
-        approved = gate_res.action in {"accept_new_best", "accept"} and not hard_regression
+        approved = gate_res.action in {"accept_new_best", "accept"} and not (
+            hard_regression or execution_failed
+        )
         if approved:
             self._best_by_skill[candidate.name] = (
                 gate_res.best_skill,
@@ -398,10 +404,13 @@ class SkillValidationGate:
 
         return {
             "approved": approved,
-            "gate_action": "reject" if hard_regression else gate_res.action,
+            "gate_action": gate_res.action if approved else "reject",
+            "execution_failed": execution_failed,
             "reason": (
                 "approved"
                 if approved
+                else "validation_execution_error"
+                if execution_failed
                 else "hard_failure_regression"
                 if hard_regression
                 else "no_validation_gain"

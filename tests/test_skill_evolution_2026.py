@@ -474,3 +474,183 @@ def test_trace_summary_extracted_on_tools_and_omitted_on_clean_disabled_turn(tmp
         assert ts["turn_state"] == "completed"
     finally:
         asyncio.run(agent_tools.close())
+
+
+def test_interactive_cli_submits_leading_skill_as_task(tmp_path):
+    from weyra.main import InputCoordinator, interactive
+
+    for name, user_invocable in (("manual-only", True), ("plan", True), ("model-only", False)):
+        _write_skill(
+            tmp_path, name, description="Test skill", body=f"Instructions for {name}.",
+            disable_model_invocation=user_invocable, user_invocable=user_invocable,
+        )
+    prompt = '/manual-only Check the value "as written'
+    runtime = _offline_runtime([ModelResponse("Task complete.", usage=Usage(8, 3))])
+
+    async def run():
+        agent = Agent(tmp_path, runtime, enable_memory=False, enable_evolution=False)
+        inputs = InputCoordinator()
+        for line in ("/plan on", "/unknown-skill", "/model-only", prompt):
+            inputs.queue.put_nowait(line)
+
+        async def close_input():
+            while not inputs.queue.empty() or agent._running:
+                await asyncio.sleep(0.01)
+            inputs.queue.put_nowait(None)
+
+        try:
+            async with asyncio.timeout(5):
+                await asyncio.gather(interactive(agent, inputs), close_input())
+            assert agent.permission_mode == "plan"
+            assert [m.content for m in agent.session.project() if m.source == "user"] == [prompt]
+            invoked = [m.provider_data["skill_name"] for m in agent.session.project()
+                       if m.source == "skill_invocation"]
+            assert invoked == ["manual-only"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_tui_submits_leading_skill_through_editor(tmp_path):
+    import pytest
+
+    pytest.importorskip("textual")
+    from weyra.service import WeyraAppService
+    from weyra.tui.app import WeyraTUIApp
+    from weyra.tui.widgets.message import UserMessageWidget
+
+    _write_skill(
+        tmp_path, "manual-only", description="Manual skill", body="Keep original text.",
+        disable_model_invocation=True,
+    )
+    prompt = '/manual-only Keep the quote "'
+    runtime = _offline_runtime([
+        ModelResponse("Initial task complete.", usage=Usage(8, 3)),
+        ModelResponse("Skill task complete.", usage=Usage(8, 3)),
+    ])
+
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        provider = runtime.registry.get("offline")
+        scripted_stream = provider.stream
+
+        async def pause_first_request(request, context):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            async for event in scripted_stream(request, context):
+                yield event
+
+        provider.stream = pause_first_request
+        service = WeyraAppService(
+            tmp_path, runtime_factory=lambda: runtime, enable_memory=False, enable_evolution=False,
+        )
+        app = WeyraTUIApp(service)
+        async with app.run_test(size=(120, 42)) as pilot:
+            await pilot.pause()
+            first_prompt = "Start the first task."
+            app.editor_area.set_text(first_prompt)
+            await pilot.press("enter")
+            await asyncio.wait_for(started.wait(), timeout=5)
+            app.editor_area.set_text(prompt)
+            await pilot.press("enter")
+            await pilot.pause()
+            queued = [r["data"] for r in service.agent.session.records if r["kind"] == "input_queued"]
+            assert [(record["kind"], record["text"]) for record in queued] == [("follow_up", prompt)]
+            release.set()
+            assert service._active_task is not None
+            await asyncio.wait_for(service._active_task, timeout=5)
+            await pilot.pause()
+            messages = service.agent.session.project()
+            assert any(m.source == "skill_invocation" and m.provider_data["skill_name"] == "manual-only"
+                       for m in messages)
+            assert any(m.content == prompt for m in messages)
+            assert app.editor_area.editor.text == ""
+            assert [widget.content for widget in app.chat_view.query(UserMessageWidget)] == [
+                first_prompt, prompt,
+            ]
+
+    asyncio.run(run())
+
+
+def test_validation_retries_execution_error_and_reuses_completed_results(tmp_path, monkeypatch):
+    from weyra.skill_judge import _cache_key, _load_cache, _save_cache
+
+    _write_skill(tmp_path, "check-source", description="Report check", body="Initial instructions.")
+    skills = SkillStore(tmp_path, skill_dirs=[])
+    old = skills.load("check-source")
+    runtime = _offline_runtime()
+    manifest = {"cases": [{
+        "id": "report",
+        "prompt": "Write a report.",
+        "files": {},
+        "expected_artifacts": {"out.txt": "ok"},
+        "deterministic_only": True,
+    }]}
+
+    async def run():
+        session = SessionStore(project=tmp_path, session_id="validation-cache")
+        budget = Budget()
+        try:
+            gate = SkillValidationGate(runtime, budget, manifest, session=session)
+            evolution = EvolutionStore(skills, session=session)
+            edits = [{"op": "append", "content": "Improved instructions."}]
+            candidate = evolution.apply(
+                old.name, edits, base_hash=old.content_hash,
+                permission_mode="acceptEdits", _prepare_only=True,
+            )
+            attempts = []
+
+            async def propose(_):
+                return {"action": "apply", "name": old.name, "edits": edits}
+
+            async def execute(snapshot, case, context=None):
+                attempts.append(snapshot.content_hash)
+                if snapshot == old and attempts.count(old.content_hash) == 1:
+                    raise TimeoutError("Temporary failure during validation")
+                return {
+                    "final": "Completed",
+                    "artifacts": {"out.txt": "ok" if snapshot == candidate else "bad"},
+                    "hard_checks": [],
+                    "hard_failures": 0,
+                    "passed": snapshot == candidate,
+                }
+
+            monkeypatch.setattr(gate, "_execute_case", execute)
+            update = await evolution.maintain(
+                {"user": "Write a report."}, propose, target_snapshot=old,
+                validation_gate=gate, permission_mode="acceptEdits",
+            )
+            assert update["status"] == "rejected"
+            assert skills.load(old.name) == old
+            assert evolution.rejected_edits(old.name) == []
+            initial = update["validation_report"]
+            assert initial["approved"] is False
+            assert initial["reason"] == "validation_execution_error"
+            error = initial["per_case"][0]["old"]
+            assert error["error"] == "TimeoutError"
+
+            path, entries = _load_cache(gate, old.name)
+            baseline_key = _cache_key(runtime, old, gate.cases[0])
+            assert baseline_key not in entries
+
+            # Upgrade from a persisted error written by an earlier version.
+            entries[baseline_key] = error
+            _save_cache(path, entries)
+            restored = SkillValidationGate(runtime, budget, manifest, session=session)
+            monkeypatch.setattr(restored, "_execute_case", execute)
+            retry = await restored.evaluate(old, candidate)
+            assert retry["approved"] is True
+            assert retry["cache"] == {"hits": 1, "misses": 1}
+            assert attempts == [old.content_hash, candidate.content_hash, old.content_hash]
+
+            cached = await restored.evaluate(old, candidate)
+            assert cached["cache"] == {"hits": 2, "misses": 0}
+            assert cached["per_case"][0]["old"]["passed"] is False
+        finally:
+            session.close()
+            await runtime.close()
+
+    asyncio.run(run())
