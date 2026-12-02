@@ -37,6 +37,7 @@
 /.github/workflows/*
 !/.github/workflows/ci.yml
 /docs/*
+!/docs/project-evolution.md
 !/docs/skill-evolution.md
 !/docs/figures/
 /docs/figures/*

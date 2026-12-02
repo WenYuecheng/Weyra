@@ -18,7 +18,7 @@ Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和�
 | **五语言编码修复** | GLM-5.3-Flash、最多两次提交，168 道最终有效配对题上 **122/168 对 110/168**，净增 **12 道**。首轮失败后的修复率为 **60.98% 对 50.41%**。 |
 | **故障恢复与治理** | **6/6 类**离线故障注入通过，覆盖技能发布中断、工具中断、并发写入、附属文件漂移、审批策略变化和重启后预算恢复。 |
 
-各项结果的版本、对照、分母、逐语言明细和复现命令汇总在[技术报告与评测](docs/skill-evolution.md)。
+各项结果的版本、对照、分母、逐语言明细和复现命令汇总在[技能演进技术报告与评测](docs/skill-evolution.md)，全项目阶段变更与最新记忆/分支摘要演进见[项目演进与更新报告](docs/project-evolution.md)。
 
 ## 运行架构
 
@@ -90,10 +90,13 @@ weyra "阅读项目并总结核心执行链路" --project .
 | 帮助 / 会话 / 技能 / 模型 | `F1` / `F2` / `F3` / `F4`，或使用 `/help`、`/sessions`、`/skills`、`/models` |
 | 用量 / 费用 | `/usage`、`/cost` |
 | 计划权限 / 上下文压缩 | `/plan on`、`/plan off`、`/compact` |
-| 会话分支 / 派生 | `/branch`、`/fork` |
+| 会话分支 / 派生 | `/tree`、`/branch [record] [--no-summary]`、`/fork` |
+| 项目记忆 | `/memory [query]`、`/memory save <name> "<content>"`，支持 `--no-memory` 与 `--memory-nudge-interval` |
 | 目标恢复 / 重新开始 | `/goal resume`、`/goal restart` |
 | 技能历史 / 版本回滚 | `/skill-history <name>`、`/skill-rollback <name> <version>` |
 | 取消任务 / 清空草稿 / 退出 | `Ctrl+C`，依当前状态执行 |
+
+从 `/tree` 选取记录 ID 后，用 `/branch <record>` 切换分支。Weyra 默认通过压缩模型路由概括离开路径上的尝试、失败原因和后续方向，在目标分支保存一条可恢复的分支摘要。摘要计入模型调用用量。加上 `--no-summary` 可直接切换。
 
 ## 实际运行截图
 

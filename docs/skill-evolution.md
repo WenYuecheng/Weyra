@@ -1,6 +1,6 @@
 # Weyra 技能演进技术报告与评测
 
-**审阅日期** 2026-11-29　**实现快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a)
+**审阅日期** 2026-11-29　**实现快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a)（后续项目级演进及分支摘要、记忆系统修复见[项目演进与更新报告](project-evolution.md)）
 
 ## 摘要
 
