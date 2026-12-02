@@ -44,7 +44,7 @@ TUI_COMMANDS: tuple[TUICommand, ...] = (
     TUICommand("/clear", "", "清空当前上下文，保留记录与费用"),
     TUICommand("/goal", "[text]", "查看或设置目标"),
     TUICommand("/tree", "", "查看会话记录树"),
-    TUICommand("/branch", "<record>", "切换到指定记录分支"),
+    TUICommand("/branch", "[record] [--no-summary]", "切换分支并带上旧分支摘要"),
     TUICommand("/fork", "<name>", "分叉当前会话"),
     TUICommand("/steer", "<text>", "提交引导消息"),
     TUICommand("/refresh", "", "刷新项目指令、记忆与技能"),

@@ -1,7 +1,7 @@
 """工作区动态资源可溯源加载与提示词基线稳定性保障模块 (Workspace Resource Loader & Sourced Context).
 
 【架构定位】
-负责将工作区易变的外部环境事实（AGENTS.md / WEYRA.md 项目规则、长期记忆索引、技能目录摘要）
+负责将工作区易变的外部环境事实（AGENTS.md / WEYRA.md 项目规则、技能目录摘要）
 转化为携带明确出处与版本的受管上下文消息，与静态系统提示词物理隔离，保障服务端 KV Cache 前缀稳定。
 
 【开源框架与学术论文溯源】
@@ -64,7 +64,7 @@ class ResourceLoader:
         )
 
     def refresh_project_rules(self) -> None:
-        """在单个独占事务中比对并原子追加变更的项目规则、记忆索引与 `<available_skills>` 快照。"""
+        """在单个事务中追加变更后的项目规则及技能目录快照。"""
         if self._system_override is not None:
             return
         rules = self._project_rules()
@@ -74,8 +74,6 @@ class ResourceLoader:
             "project_rules": "\n\n".join(
                 f"Project instructions ({name}):\n{text}" for name, text in rules.items()
             ),
-            "memory": "Memory index snapshot:\n"
-            + "\n".join(sorted(item["id"] for item in self.memory.list())),
             "skills": skills_text,
         }
         fingerprints = {source: digest(content) for source, content in snapshots.items()}

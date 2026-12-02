@@ -892,6 +892,7 @@ class SessionStore:
         3. 若链条中途出现 `compaction`（结构化压缩摘要）或 `seed`（Fork 会话种子）事件，
            之前的所有历史消息被原子替换为压缩后或种子快照中的保留消息，实现上下文确定性收缩，
            保证提供给大模型的上下文紧凑且语法严格闭合。
+        4. `branch_summary` 作为带来源的参考消息追加到目标分支的上下文。
 
         Args:
             leaf: 可选的目标叶节点 ID，默认使用当前最新 `self.leaf`。
@@ -1101,7 +1102,45 @@ class SessionStore:
         value = (self.goal_state() if kind == 'goal' else self.model_state() if kind == 'model_change' else self._unit_state('latest').get(kind))
         return json.loads(canonical(value)) if value is not None else None
 
-    def branch(self, record_id: str) -> str:
+    def _validate_branch_point(self, record_id: str) -> None:
+        if record_id not in self._by_id:
+            raise SessionError("Unknown branch point")
+        pending = set()
+        for message in self.project(record_id):
+            pending.update(call.id for call in message.tool_calls)
+            if message.tool_call_id:
+                pending.discard(message.tool_call_id)
+        if pending:
+            raise SessionError("Cannot branch inside an incomplete tool batch")
+
+    def branch_history(self, record_id: str) -> tuple[str, list[Message]]:
+        """Return the source leaf and conversation unique to the departing branch."""
+        with self._lock:
+            self._validate_branch_point(record_id)
+            source_leaf = self.leaf
+            if source_leaf is None:
+                raise SessionError("No active branch")
+            if source_leaf == record_id:
+                return source_leaf, []
+            target_ids = {record["id"] for record in self.chain(record_id)}
+            messages = []
+            for record in reversed(self.business_chain()):
+                if record["id"] in target_ids:
+                    break
+                kind, data = record["kind"], record["data"]
+                if kind in {"seed", "compaction"} and data.get("reason") == "user_clear":
+                    break
+                if kind == "message" and data.get("role") in {"user", "assistant"}:
+                    message = Message.from_dict(data)
+                    if message.content.strip() and (
+                        message.role == "assistant" or message.source_kind == "instruction"
+                    ):
+                        messages.append(message)
+            return source_leaf, list(reversed(messages))
+
+    def branch(
+        self, record_id: str, *, summary: str | None = None, source_leaf: str | None = None
+    ) -> str:
         """在会话树的指定历史节点上开辟新分支 (Branch in Session Tree DAG)。
 
         【Pi Agent 会话树分支哲学与防 400 校验】
@@ -1113,6 +1152,8 @@ class SessionStore:
 
         Args:
             record_id: 作为新分支起点的历史事件唯一标识符。
+            summary: 可选的离开分支摘要，与分支事件一起原子写入。
+            source_leaf: 生成摘要时离开分支的叶节点 ID。
 
         Returns:
             str: 新生成并落盘的 'branch' 事件唯一 ID。
@@ -1121,17 +1162,17 @@ class SessionStore:
             SessionError: 当指定起点不存在或位于未闭合的工具调用批次中间时抛出。
         """
         with self.transaction():
-            if record_id not in self._by_id:
-                raise SessionError("Unknown branch point")
-            pending = set()
-            for message in self.project(record_id):
-                pending.update(call.id for call in message.tool_calls)
-                if message.tool_call_id:
-                    pending.discard(message.tool_call_id)
-            if pending:
-                raise SessionError("Cannot branch inside an incomplete tool batch")
+            self._validate_branch_point(record_id)
+            if summary is not None and source_leaf not in self._by_id:
+                raise SessionError("Unknown branch summary source")
             self.leaf = record_id
-            return self.append("branch", {"from": record_id}, checkpoint=True)["id"]
+            branch_id = self.append("branch", {"from": record_id}, checkpoint=True)["id"]
+            if summary is not None:
+                self.append(
+                    "branch_summary", {"summary": summary, "source_leaf": source_leaf},
+                    checkpoint=True, ignorable=True,
+                )
+            return branch_id
 
     def fork(self, path=None, *, session_id=None, delegated=False) -> SessionStore:
         """从当前会话投影深度复制并派生出全新的子会话存储 (Fork Session for Subagent)。

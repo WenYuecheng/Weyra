@@ -26,8 +26,10 @@ from pathlib import Path
 
 from weyra.agent_loop import AgentLoop
 from weyra.online_skill_evolution import OnlineSkillEvolution
-from weyra.core.context import ContextManager
-from .session_bridge import ContextSessionBridge
+from weyra.core.branch_summary import summarize_branch
+from weyra.core.context import ContextManager, ContextOverflow
+from .memory_capture import MemoryCapture
+from .session_bridge import ContextSessionBridge, memory_reference
 from weyra.contracts import Message, ToolResult, ToolSpec, canonical, digest
 from weyra.skill_evolution import EvolutionStore
 from weyra.jobs import Jobs
@@ -35,7 +37,8 @@ from weyra.memory import MemoryStore
 from weyra.skills import SkillStore
 from weyra.frontmatter import atomic, reject_symlinks
 from weyra.mcp_client import MCPManager
-from weyra.core.state import Budget, RunContext
+from weyra.core.state import Budget, BudgetExceeded, RunContext
+from weyra.llm.providers import ModelError
 from weyra.session import SessionStore
 from weyra.core.tools import ToolRuntime
 from weyra.tools import install_builtin_tools
@@ -77,6 +80,7 @@ class CodingAgent(AgentLoop):
         task_token_limit=None,
         goal_policy=None,
         enable_memory=True,
+        memory_nudge_interval: int = 10,
         enable_evolution=None,
         evolution_validation_gate=None,
         depth=0,
@@ -110,6 +114,7 @@ class CodingAgent(AgentLoop):
             max_steps: 单轮交互允许的最大思考步数，默认 40。
             task_token_limit: 当前任务独占的 Token 预算限制。
             enable_memory: 是否启用长期记忆库。
+            memory_nudge_interval: 后台记忆复盘的用户轮次间隔，0 表示关闭复盘。
             enable_evolution: 是否启用在线技能自主演化。
             evolution_validation_gate: 技能演化的验证测试门禁回调或规格。
             depth: 智能体委托深度（主智能体为 0，子代理为 1）。
@@ -124,6 +129,8 @@ class CodingAgent(AgentLoop):
             ValueError: 当启用了演化但未配置合规验证门禁时抛出。
             PermissionError: 当状态目录逃逸项目边界时抛出。
         """
+        if type(memory_nudge_interval) is not int or memory_nudge_interval < 0:
+            raise ValueError("memory_nudge_interval must be a nonnegative integer")
         if evolution_validation_gate is not None and not callable(evolution_validation_gate):
             raise TypeError("evolution_validation_gate must be an async callable")
         evolution_config = getattr(runtime, "skill_evolution", {})
@@ -160,7 +167,11 @@ class CodingAgent(AgentLoop):
         try:
             self.session.recover_interrupted()
             self.budget.attach(self.session)
-            self.memory = MemoryStore(self.project)
+            self.memory = MemoryStore(self.project) if self.enable_memory else None
+            self._memory_capture = (
+                MemoryCapture(self, memory_nudge_interval) if self.memory is not None else None
+            )
+            self._context_session = ContextSessionBridge(self.session, self.memory)
             self.skills = SkillStore(self.project)
             self.evolution = EvolutionStore(
                 self.skills,
@@ -189,6 +200,7 @@ class CodingAgent(AgentLoop):
             self.context: RunContext | None = None
             self._active_task = None
             self._running = False
+            self._branching = False
             self._closed = False
             recovered = {'latest': {'goal': self.session.goal_state(), 'model_change': self.session.model_state()}, 'queues': self.session.input_queue_state()}
             self._queues = copy.deepcopy(recovered["queues"])
@@ -211,7 +223,7 @@ class CodingAgent(AgentLoop):
                 else getattr(runtime, "context_policy", None)
             )
             self.context_manager = ContextManager(
-                ContextSessionBridge(self.session),
+                self._context_session,
                 self.runtime.resolve("main"),
                 prompt,
                 policy=self._context_policy,
@@ -465,11 +477,19 @@ class CodingAgent(AgentLoop):
 
         async def memory_search(args, ctx):
             """记忆语义检索工具处理闭包 (Handler for memory_search)。"""
-            return await self.memory.recall(args["query"])
+            entries = await self.memory.recall_entries(args["query"])
+            return ToolResult(
+                "", "memory_search", "\n".join(item["wrapped"] for item in entries),
+                structured={"memory_refs": [memory_reference(self.memory, item) for item in entries]},
+            )
 
         def memory_save(args, ctx):
             """记忆持久化工具处理闭包 (Handler for memory_save)。"""
-            return self.memory.update(args["name"], args["content"])
+            record = self._memory_capture.save_from_model(
+                args["name"], args["content"], args["evidence"], ctx
+            )
+            return {"id": record["id"], "version": record["version"],
+                    "content_hash": record["content_hash"], "status": "saved"}
 
         def memory_delete(args, ctx):
             """记忆删除工具处理闭包 (Handler for memory_delete)。"""
@@ -585,30 +605,18 @@ class CodingAgent(AgentLoop):
             self._goal_ref = self.goals.ref()
             return asdict(self.goal)
 
-        add(
-            "memory_search",
-            "Search sourced project memory",
-            {"query": text},
-            ["query"],
-            memory_search,
-            mode="read",
-        )
-        add(
-            "memory_save",
-            "Save a sourced project fact",
-            {"name": text, "content": text},
-            ["name", "content"],
-            memory_save,
-            "write",
-        )
-        add(
-            "memory_delete",
-            "Delete a project memory",
-            {"name": text},
-            ["name"],
-            memory_delete,
-            "write",
-        )
+        if self.memory is not None:
+            add("memory_search", "Search sourced project memory", {"query": text},
+                ["query"], memory_search, mode="read")
+            add(
+                "memory_save",
+                "Save a durable project fact as a verbatim excerpt. Provide the exact supporting "
+                "quote from this turn's direct user input or an observed successful file read.",
+                {"name": text, "content": text, "evidence": text},
+                ["name", "content", "evidence"], memory_save, "write",
+            )
+            add("memory_delete", "Delete a project memory", {"name": text},
+                ["name"], memory_delete, "write")
         add(
             "skill",
             "Load a pinned skill, read one of its bundled resource files, or execute its isolated workflow",
@@ -788,6 +796,8 @@ class CodingAgent(AgentLoop):
             item["state"] in {"pending", "running"} for item in self.children.list()
         ):
             raise RuntimeError("Wait for active tasks before clearing context")
+        if self._memory_capture is not None:
+            self._memory_capture.cancel()
         manager = self.context_manager
         with self.session.transaction():
             for queue in self._queues.values():
@@ -806,9 +816,24 @@ class CodingAgent(AgentLoop):
         self.goal = None
         self.children.drain_results()
         self.context_manager = ContextManager(
-            ContextSessionBridge(self.session), manager.model, manager.system,
+            self._context_session, manager.model, manager.system,
             policy=self._context_policy, reserved_output=manager._reserved_output,
         )
+
+    def save_memory(self, name: str, content: str) -> dict:
+        """Save or correct a memory supplied directly through the user command."""
+        if self._memory_capture is None:
+            raise ValueError("Memory is disabled")
+        if self._running or self.permission_mode in {"plan", "dontAsk"}:
+            raise ValueError("Memory writes unavailable in the current state")
+        record = self._memory_capture.save_from_user(name, content)
+        return {"id": record["id"], "version": record["version"],
+                "content_hash": record["content_hash"], "status": "saved"}
+
+    async def wait_for_memory_capture(self) -> None:
+        """Wait for a due review when the caller has finished delivering a one-shot reply."""
+        if self._memory_capture is not None:
+            await self._memory_capture.wait()
 
     def branch(self, record_id: str) -> str:
         """在 SessionStore 的 DAG 树形历史中切换激活叶子节点 (Switch Active Branch Leaf)。
@@ -828,13 +853,65 @@ class CodingAgent(AgentLoop):
         Raises:
             RuntimeError: 当有活跃任务或后台维护协程正在执行时抛出。
         """
+        self._ensure_branch_idle()
+        return self._switch_branch(record_id)
+
+    async def branch_with_summary(self, record_id: str) -> tuple[str, str | None]:
+        """Switch branches and return the new leaf and any summary status message."""
+        self._ensure_branch_idle()
+        source_leaf, history = self.session.branch_history(record_id)
+        history = self._context_session.summary_view(history)
+        if not history:
+            return self._switch_branch(record_id), None
+        if self._memory_capture is not None:
+            self._memory_capture.cancel()
+
+        ctx = RunContext(self.project, self.session, self.budget, self.permission_mode)
+        previous_context = self.context
+        self.context = ctx
+        self._running = True
+        self._branching = True
+        self._active_task = asyncio.current_task()
+        summary = None
+        try:
+            try:
+                summary = await summarize_branch(
+                    self.runtime, ctx, history, context_version=self.context_manager.version
+                )
+                note = "Branch summary saved."
+            except ModelError as error:
+                note = f"Branch summary unavailable (model error: {error.kind})."
+            except (BudgetExceeded, ContextOverflow, ValueError) as error:
+                note = f"Branch summary unavailable ({type(error).__name__})."
+            ctx.check_cancelled()
+        except asyncio.CancelledError:
+            if ctx.cancel_event.is_set():
+                raise RuntimeError("Branch switch cancelled") from None
+            raise
+        finally:
+            try:
+                await ctx.close()
+            finally:
+                self.context = previous_context
+                self._running = False
+                self._branching = False
+                self._active_task = None
+        return self._switch_branch(record_id, summary=summary, source_leaf=source_leaf), note
+
+    def _ensure_branch_idle(self) -> None:
         if self._running or any(
             item["state"] in {"pending", "running"} for item in self.children.list()
         ):
             raise RuntimeError("Wait for active tasks before switching branches")
         if self._background:
             raise RuntimeError("Wait for skill maintenance before switching branches")
-        self.session.branch(record_id)
+
+    def _switch_branch(
+        self, record_id: str, *, summary: str | None = None, source_leaf: str | None = None
+    ) -> str:
+        self.session.branch(record_id, summary=summary, source_leaf=source_leaf)
+        if self._memory_capture is not None:
+            self._memory_capture.cancel()
         self.children.drain_results()
         recovered = {'latest': {'pending_window': self.session.latest('pending_window'), 'goal': self.session.goal_state()}, 'queues': self.session.input_queue_state()}
         self._pending_window = recovered["latest"].get("pending_window")
@@ -844,7 +921,7 @@ class CodingAgent(AgentLoop):
         self._goal_ref = self.goals.ref() if self.goal else None
         self._queues = copy.deepcopy(recovered["queues"])
         self.context_manager = ContextManager(
-            ContextSessionBridge(self.session),
+            self._context_session,
             self.runtime.resolve("main"),
             self._system(self.skills.capture_catalog()),
             policy=self._context_policy,
@@ -873,6 +950,8 @@ class CodingAgent(AgentLoop):
         self.abort()
         if self._active_task and self._active_task is not asyncio.current_task():
             await asyncio.gather(self._active_task, return_exceptions=True)
+        if self._memory_capture is not None:
+            await asyncio.gather(*self._memory_capture.cancel(), return_exceptions=True)
         errors = []
         try:
             await self.children.close()
@@ -881,7 +960,10 @@ class CodingAgent(AgentLoop):
         for task in list(self._background):
             task.cancel()
         await asyncio.gather(*self._background, return_exceptions=True)
-        cleanups = [("memory", self.memory.close), ("mcp", self.mcp.close)]
+        cleanups = []
+        if self.memory is not None:
+            cleanups.append(("memory", self.memory.close))
+        cleanups.append(("mcp", self.mcp.close))
         if self._owns_jobs:
             cleanups.append(("jobs", self.jobs.close))
         if close_runtime and self.owns_runtime:

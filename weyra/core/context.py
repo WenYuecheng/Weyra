@@ -748,8 +748,9 @@ class ContextManager:
                 True,
             )
         self._tools_hash = tools_hash
-        messages = self._visible_messages(self.session.project())
-        measurement = self._measure(self.session.project(), tools, purpose)
+        projection = self.session.project()
+        messages = self._visible_messages(projection)
+        measurement = self._measure(projection, tools, purpose)
         self._record_measurement(measurement)
         return PreparedRequest(
             self.model,
@@ -1316,46 +1317,43 @@ class ContextManager:
         if not groups:
             return pruned
         covered = [m for group in groups for m in group]
+        summary_view = getattr(self.session, "summary_view", None)
+        summary_input = summary_view(covered) if summary_view is not None else covered
         version = self.version
         snapshot = canonical([m.to_dict() for m in messages])
         marker = None
         summary = None
         stage = "summary"
-        try:
-            summary = await self._summarize(runtime, context, covered, attempt_budget=attempts)
-            stage = "validation"
-            text = (
-                CHECKPOINT_PREAMBLE
-                + "\n\n"
-                + SUMMARY_OPEN_TAG
-                + "\n"
-                + summary
-                + "\n"
-                + SUMMARY_CLOSE_TAG
-                if self.summary_mode == "dsh_checkpoint"
-                else "Session summary (sourced task state):\n" + canonical(summary)
-            )
-            marker = Message("user", text, source="compaction")
-            if estimate_tokens(marker.to_dict()) >= estimate_tokens([m.to_dict() for m in covered]):
-                raise ValueError("Summary is not smaller than covered content")
-        except (ValueError, ContextOverflow, ModelError) as error:
-            self._compression_failure(context, trigger, stage,
-                error.kind if isinstance(error, ModelError) else str(error), attempts, record_start)
-            marker = None
-            context.check_cancelled()
-            if self.version != version or snapshot != canonical(
-                [m.to_dict() for m in self.session.project()]
-            ):
+        if summary_input:
+            try:
+                summary = await self._summarize(runtime, context, summary_input, attempt_budget=attempts)
+                stage = "validation"
+                text = (
+                    CHECKPOINT_PREAMBLE
+                    + "\n\n"
+                    + SUMMARY_OPEN_TAG
+                    + "\n"
+                    + summary
+                    + "\n"
+                    + SUMMARY_CLOSE_TAG
+                    if self.summary_mode == "dsh_checkpoint"
+                    else "Session summary (sourced task state):\n" + canonical(summary)
+                )
+                marker = Message("user", text, source="compaction")
+                if estimate_tokens(marker.to_dict()) >= estimate_tokens([m.to_dict() for m in covered]):
+                    raise ValueError("Summary is not smaller than covered content")
+            except (ValueError, ContextOverflow, ModelError) as error:
+                self._compression_failure(context, trigger, stage,
+                    error.kind if isinstance(error, ModelError) else str(error), attempts, record_start)
+                context.check_cancelled()
                 return pruned
-        if marker is None:
-            return pruned
         context.check_cancelled()
         if version != self.version or snapshot != canonical(
             [m.to_dict() for m in self.session.project()]
         ):
             self._compression_failure(context, trigger, "publication", "context_changed", attempts, record_start)
             return pruned
-        projected = [marker] + tail
+        projected = [marker, *tail] if marker is not None else tail
         complete_groups(projected)
         measurement_before = self._measure(messages, self._tools)
         measurement_after = self._measure(projected, self._tools)

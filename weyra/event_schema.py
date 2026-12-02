@@ -21,6 +21,7 @@ OWNED = frozenset((
     "attempt_start",
     "baseline",
     "branch",
+    "branch_summary",
     "budget_checkpoint",
     "budget_settlement",
     "child_result",
@@ -46,7 +47,9 @@ OWNED = frozenset((
     "job_status",
     "job_transfer",
     "mcp_trust",
+    "memory_capture",
     "memory_recall",
+    "memory_write",
     "message",
     "model_change",
     "model_request",
@@ -122,6 +125,11 @@ def validate_event(kind: str, data: dict, version: int = 1, ignorable: bool = Tr
             data.get("content", ""), str
         ):
             raise ValueError("Invalid message payload")
+    if kind == "branch_summary" and any(
+        not isinstance(data.get(key), str) or not data[key].strip()
+        for key in ("summary", "source_leaf")
+    ):
+        raise ValueError("Invalid branch summary payload")
     if kind == "input_queued" and (
         data["kind"] not in {"steering", "follow_up"}
         or any(not isinstance(data[k], str) for k in ("id", "text"))

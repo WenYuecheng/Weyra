@@ -28,6 +28,7 @@ import os
 import re
 import tempfile
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -100,21 +101,28 @@ def rank(query: str, items: list[tuple[Any, str]], limit: int) -> list[Any]:
     Returns:
         list[Any]: 按 BM25 评分降序排列的原始 item 载荷列表。
     """
-    q = set(tokens(query))
-    docs = [Counter(tokens(text)) for _, text in items]
-    n = len(docs)
-    avg = sum(sum(d.values()) for d in docs) / max(n, 1) or 1
+    return rank_counts(query, ((item, Counter(tokens(text))) for item, text in items), limit)
+
+
+def rank_counts(query: str, items: Iterable[tuple[Any, Counter[str]]], limit: int) -> list[Any]:
+    """按同一 BM25 公式排序，允许调用者复用未变文档的词频。"""
+    terms = set(tokens(query))
+    if not terms:
+        return []
+    documents = [(item, counts, counts.total()) for item, counts in items]
+    n = len(documents)
+    avg = sum(length for _, _, length in documents) / max(n, 1) or 1
+    frequencies = Counter(term for _, counts, _ in documents for term in terms.intersection(counts))
+    weights = {
+        term: math.log(1 + (n - df + 0.5) / (df + 0.5)) for term, df in frequencies.items()
+    }
     scores = []
-    for (item, _), d in zip(items, docs):
+    for item, counts, length in documents:
         score = 0
-        for term in q:
-            freq = d[term]
-            df = sum(term in x for x in docs)
+        for term in terms:
+            freq = counts[term]
             score += (
-                math.log(1 + (n - df + 0.5) / (df + 0.5))
-                * freq
-                * 2.2
-                / (freq + 1.2 * (0.25 + 0.75 * sum(d.values()) / avg))
+                weights[term] * freq * 2.2 / (freq + 1.2 * (0.25 + 0.75 * length / avg))
                 if freq
                 else 0
             )

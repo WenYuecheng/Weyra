@@ -62,6 +62,8 @@ def parser():
     result.add_argument("--task-token-limit", type=int)
     result.add_argument("--no-evolution", action="store_true")
     result.add_argument("--no-memory", action="store_true")
+    result.add_argument("--memory-nudge-interval", type=int, default=10,
+                        help="User turns between background memory reviews. 0 disables review.")
     result.add_argument(
         "--demo",
         action="store_true",
@@ -355,6 +357,7 @@ async def run(args):
                 max_steps=args.max_steps,
                 task_token_limit=args.task_token_limit,
                 enable_memory=not args.no_memory,
+                memory_nudge_interval=args.memory_nudge_interval,
                 enable_evolution=False if args.no_evolution or args.demo else None,
             )
             return await run_tui_async(service, ascii_only=args.no_icons)
@@ -380,6 +383,7 @@ async def run(args):
             max_steps=args.max_steps,
             task_token_limit=args.task_token_limit,
             enable_memory=not args.no_memory,
+            memory_nudge_interval=args.memory_nudge_interval,
             enable_evolution=False if args.no_evolution or args.demo else None,
             on_event=events,
         )
@@ -389,6 +393,7 @@ async def run(args):
                     args.prompt or "Read .weyra/demo-fixture.txt and report the result."
                 )
             )
+            await agent.wait_for_memory_capture()
             return 0
         return await interactive(agent, inputs, display=display)
     finally:

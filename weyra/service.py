@@ -239,6 +239,7 @@ class WeyraAppService:
         max_steps: int = 40,
         task_token_limit: int | None = None,
         enable_memory: bool = True,
+        memory_nudge_interval: int = 10,
         enable_evolution: bool | None = None,
         budget_limit_tokens: int = 200000,
         budget_limit_calls: int = 50,
@@ -262,6 +263,7 @@ class WeyraAppService:
             max_steps: 单轮自主推理的最大交互步数上限，默认 40 步。
             task_token_limit: 单任务作用域的 Token 消耗上限防护阈值。
             enable_memory: 是否激活长期持久化记忆子系统。
+            memory_nudge_interval: 后台记忆复盘的用户轮次间隔，0 表示关闭复盘。
             enable_evolution: 是否激活技能演化引擎（SkillOpt/SkillDiff）。
             budget_limit_tokens: 会话级别全局 Token 预算硬性上限，默认 200,000。
             budget_limit_calls: 会话级别大模型 API 调用次数上限，默认 50 次。
@@ -278,6 +280,7 @@ class WeyraAppService:
         self.max_steps = max_steps
         self.task_token_limit = task_token_limit
         self.enable_memory = enable_memory
+        self.memory_nudge_interval = memory_nudge_interval
         self.enable_evolution = enable_evolution
         self.budget_limit_tokens = budget_limit_tokens
         self.budget_limit_calls = budget_limit_calls
@@ -382,6 +385,7 @@ class WeyraAppService:
             max_steps=self.max_steps,
             task_token_limit=self.task_token_limit,
             enable_memory=self.enable_memory,
+            memory_nudge_interval=self.memory_nudge_interval,
             enable_evolution=self.enable_evolution,
             on_event=service_events,
         )
@@ -409,7 +413,9 @@ class WeyraAppService:
             return "executing_tools"
         if self._is_generating:
             return "generating"
-        if self.agent and getattr(self.agent, "_background", None):
+        if self.agent and (
+            getattr(self.agent, "_branching", False) or getattr(self.agent, "_background", None)
+        ):
             return "maintaining"
         return "idle"
 
@@ -841,6 +847,8 @@ class WeyraAppService:
         if self.lifecycle != "ready":
             raise RuntimeError(f"Service not ready (state: {self.lifecycle})")
 
+        if self.agent and getattr(self.agent, "_branching", False):
+            raise RuntimeError("busy: wait for the branch switch")
         if self._is_compacting and not (self._active_task and not self._active_task.done()):
             raise RuntimeError("busy: wait for manual compaction")
 
@@ -1017,7 +1025,11 @@ class WeyraAppService:
             if name == "/memory" and args and args[0] == "save" and self._derive_activity() != "idle":
                 return CommandResult(False, "busy", "Wait for active work before writing memory")
             outputs = []
-            await run_session_command(self.agent, line, outputs.append)
+            try:
+                await run_session_command(self.agent, line, outputs.append)
+            finally:
+                if name == "/branch":
+                    self._is_cancelling = False
             self.permission_mode = self.agent.permission_mode
             result = outputs[-1] if outputs else None
             if isinstance(result, dict) and result.get("status") in {"rejected", "discarded", "error"}:

@@ -30,8 +30,10 @@ from weyra.core.hooks import UserInputHook, AgentStartHook
 
 from weyra.core.context import estimate_tokens
 from weyra.contracts import Message, PreparedRequest, ToolResult, canonical, digest, new_id
-from weyra.core.model_runtime import ModelError
 from weyra.core.state import RunContext
+from weyra.llm.providers import rendered_message_content
+from weyra.memory import memory_content_allowed
+from .session_bridge import memory_reference
 
 
 class CodingLifecycle:
@@ -51,10 +53,12 @@ class CodingLifecycle:
             str: 分配给该输入项目的全局唯一标识 ID。
 
         Raises:
-            RuntimeError: 当智能体处于 closed 关闭状态时抛出。
+            RuntimeError: 当智能体已关闭或正在切换分支时抛出。
         """
         if self._closed:
             raise RuntimeError("Agent is closed")
+        if self._branching:
+            raise RuntimeError("Wait for the branch switch before queuing input")
         item = {"id": new_id(), "kind": kind, "text": text}
         self.session.append("input_queued", item, True)
         self._queues[kind].append(item)
@@ -174,14 +178,7 @@ class CodingLifecycle:
                 for message in self.session.project()
             ):
                 self.session.add_message(Message("user", note, source="skill_catalog"))
-        if self.enable_memory:
-            visible_bytes = sum(
-                len(message.content.encode("utf-8"))
-                for message in self.session.project()
-                if message.source == "memory"
-            )
-            available_bytes = max(0, 60 * 1024 - visible_bytes)
-
+        if self.memory is not None:
             async def select(query, candidates):
                 """使用辅助 memory 模型从候选记忆中提炼最相关的 ID 清单 (Memory Selector Helper)。
 
@@ -197,7 +194,7 @@ class CodingLifecycle:
                 """
                 manifest = [
                     {"id": item["id"], "preview": item["content"][:200]}
-                    for item in candidates[:200]
+                    for item in candidates
                 ]
                 model = self.runtime.resolve("memory")
                 request = PreparedRequest(
@@ -226,60 +223,42 @@ class CodingLifecycle:
                     raise ValueError("Memory selection requires an array of IDs")
                 return ids
 
+            recall = {"turn_id": ctx.id, "injected": 0}
+
+            def note_selection(reason: str) -> None:
+                recall["reason"] = reason
+
             try:
                 entries = await self.memory.recall_entries(
-                    prompt, selector=select if self.memory.list() else None
+                    prompt, selector=select if memory_content_allowed(prompt) else None,
+                    on_selection=note_selection,
                 )
-                visible = self.session.project()
-                seen = {
-                    (m.provider_data.get("memory_path"), m.provider_data.get("memory_hash"))
-                    for m in visible
-                    if m.source == "memory"
-                }
-                injected = 0
-                # 预留实际输入上下文预算：严防记忆条目注水导致当前请求超出模型上下文窗口 (借鉴 DSH 预算硬隔离)
-                request = self.context_manager.request(self.tools.declarations())
-
-                remaining = max(
-                    0,
-                    self.context_manager.model.context_window
-                    - self.context_manager.model.max_output_tokens
-                    - estimate_tokens(request.to_dict()),
-                )
-                for item in entries:
-                    path = str(self.memory._path(item["id"]).resolve())
-                    identity = (path, item["content_hash"])
-                    raw = item["wrapped"].encode("utf-8")
-                    if identity in seen or len(raw) > available_bytes:
-                        continue
-                    tokens = estimate_tokens(item["wrapped"])
-                    if tokens > remaining:
-                        continue
-                    self.session.add_message(
-                        Message(
-                            "user",
-                            item["wrapped"],
-                            source="memory",
-                            provider_data={
-                                "memory_path": path,
-                                "memory_hash": item["content_hash"],
-                                "memory_version": item["version"],
-                            },
-                        )
+            except (OSError, ValueError) as error:
+                recall.update(reason="store_unavailable", error_type=type(error).__name__)
+            else:
+                if entries:
+                    request = self.context_manager.request(self.tools.declarations())
+                    visible = [message for message in request.messages if message.source == "memory"]
+                    available_bytes = 60 * 1024 - sum(len(m.content.encode("utf-8")) for m in visible)
+                    seen_paths = {m.provider_data.get("memory_path") for m in visible}
+                    remaining = (
+                        request.model.context_window - request.parameters["max_output_tokens"]
+                        - request.parameters["estimated_input_tokens"]
                     )
-                    seen.add(identity)
-                    available_bytes -= len(raw)
-                    remaining -= tokens
-                    injected += 1
-                self.session.append(
-                    "memory_recall", {"turn_id": ctx.id, "injected": injected}, True
-                )
-            except (ValueError, ModelError):
-                self.session.append(
-                    "memory_recall",
-                    {"turn_id": ctx.id, "injected": 0, "reason": "selection_failed"},
-                    True,
-                )
+                    for item in entries:
+                        ref = memory_reference(self.memory, item)
+                        message = Message("user", item["wrapped"], source="memory", provider_data=ref)
+                        size = len(message.content.encode("utf-8"))
+                        tokens = estimate_tokens({**message.to_dict(),
+                                                  "content": rendered_message_content(message)})
+                        if ref["memory_path"] in seen_paths or size > available_bytes or tokens > remaining:
+                            continue
+                        self.session.add_message(message)
+                        seen_paths.add(ref["memory_path"])
+                        available_bytes -= size
+                        remaining -= tokens
+                        recall["injected"] += 1
+            self.session.append("memory_recall", recall, True)
         self._accept_child_results()
 
     def _accept_child_results(self):
@@ -465,6 +444,8 @@ class CodingLifecycle:
             await ctx.close()
             self.context = None
             await ctx.emit("turn_end", {"turn_id": ctx.id, "state": state})
+            if state == "completed" and self._memory_capture is not None:
+                self._memory_capture.schedule(ctx.id)
 
     def _environment_snapshot(self) -> dict:
         """捕获当前工作区与主机运行时环境事实快照 (Capture Environment Snapshot)。
@@ -641,7 +622,10 @@ class CodingLifecycle:
 
     def abort(self):
         """向当前执行中的智能体轮次及所有底层异步协程广播取消信号 (Abort Active Turn & Async Work)。"""
-        self.memory.cancel_pending()
+        if self.memory is not None:
+            self.memory.cancel_pending()
+        if self._memory_capture is not None:
+            self._memory_capture.cancel()
         if self.context:
             self.context.cancel_event.set()
         self.harness.abort()

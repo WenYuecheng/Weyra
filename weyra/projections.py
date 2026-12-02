@@ -87,17 +87,17 @@ class ProjectionUnit:
     封装针对特定业务领域（如消息、模型、队列、目标）的状态校验、初值分配与状态递推逻辑。
     """
 
-    state_version = 1
-
-    def __init__(self, key: str, kinds: set[str], initial):
+    def __init__(self, key: str, kinds: set[str], initial, *, state_version: int = 1):
         """初始化领域投影单元。
 
         Args:
             key: 领域唯一标识（如 'messages', 'queues', 'goal'）。
             kinds: 该领域关心的事件类型集合。
             initial: 该领域的初始默认值。
+            state_version: 当前持久化投影的版本。
         """
         self.key, self.kinds, self.initial = key, frozenset(kinds), initial
+        self.state_version = state_version
 
     def init(self):
         """获取当前领域的初始隔离深拷贝状态。
@@ -181,6 +181,13 @@ class ProjectionUnit:
         ):
             return state
         if self.key == "messages":
+            if kind == "branch_summary":
+                return state + [{
+                    "id": record["id"],
+                    "role": "user",
+                    "source": "branch_summary",
+                    "content": "Previous branch exploration:\n" + data["summary"],
+                }]
             return state + [deepcopy(data)] if kind == "message" else deepcopy(data["messages"])
         if self.key == "model":
             return deepcopy(data)
@@ -236,7 +243,9 @@ class ProjectionUnit:
 
 
 UNITS = {
-    "messages": ProjectionUnit("messages", {"message", "seed", "compaction"}, []),
+    "messages": ProjectionUnit(
+        "messages", {"message", "seed", "compaction", "branch_summary"}, [], state_version=2
+    ),
     "model": ProjectionUnit("model", {"model_change"}, None),
     "queues": ProjectionUnit(
         "queues", {"input_queued", "input_consumed"}, {"steering": [], "follow_up": []}

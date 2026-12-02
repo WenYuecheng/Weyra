@@ -395,12 +395,12 @@ class WeyraTUIApp(App[None]):
                 elif res.data is not None:
                     content = res.data if isinstance(res.data, str) else json.dumps(res.data, ensure_ascii=False, indent=2, default=str)
                     msg = truncate_preview(content)[0]
-                self.chat_view.add_notice(f"命令执行: {cmd}", msg, kind="info")
                 if cmd in {"/branch", "/new", "/clear"}:
                     self.ui_state.apply_snapshot(await self.service.get_snapshot())
                     await self.chat_view.reset()
                     history = await self.service.get_history()
                     self.chat_view.load_history_cards(history.cards)
+                self.chat_view.add_notice(f"命令执行: {cmd}", msg, kind="info")
                 self.editor_area.on_submission_finished(success=True, is_command=True, submitted_text=line)
             else:
                 self.chat_view.add_notice(f"命令失败: {cmd}", res.message, kind="error")

@@ -439,6 +439,9 @@ def project_raw_session_records(records: list[dict[str, Any]]) -> list[DisplayCa
                         )
                     )
 
+        elif kind == "branch_summary":
+            cards.append(DisplayCard(rid, "branch_summary", "分支摘要", data["summary"]))
+
         elif kind == "tool_result":
             call_id = data.get("call_id")
             intent = tool_intents.get(call_id, {})

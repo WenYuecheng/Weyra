@@ -140,7 +140,7 @@ async def run_session_command(agent, line, output):
     1. /cancel: 协同中断当前正在执行的轮次；
     2. /steer [text]: 抢占式向引导队列注入即时干预文本；
     3. /followup [text]: 顺序向追问队列追加排队任务；
-    4. /branch [id]: 在指定历史节点开辟新分支（忙碌时互斥）；
+    4. /branch [id] [--no-summary]: 切换分支并保留上一条路径的摘要；
     5. /fork: 派生独立子会话沙箱（忙碌时互斥）；
     6. /clear: 原子清理未决输入并写入 user_clear 检查点（忙碌时互斥）；
     7. /plan [on|off]: 切换 DSH 两阶段确认计划模式；
@@ -194,11 +194,19 @@ async def run_session_command(agent, line, output):
         agent.tools.permission_mode = agent.permission_mode
         output(f"Plan mode turned {mode}.")
     elif name == "/branch":
-        point = args[0] if args else agent.session.leaf
+        positional = [arg for arg in args if arg != "--no-summary"]
+        if len(positional) > 1 or any(arg.startswith("-") for arg in positional):
+            raise ValueError("Usage: /branch [record] [--no-summary]")
+        point = positional[0] if positional else agent.session.leaf
         if not point:
             raise ValueError("No branch point available")
-        branch_id = agent.branch(point)
-        output(f"Created branch {branch_id} from {point}.")
+        note = None
+        if "--no-summary" in args:
+            branch_id = agent.branch(point)
+        else:
+            branch_id, note = await agent.branch_with_summary(point)
+        message = f"Created branch {branch_id} from {point}."
+        output(f"{message} {note}" if note else message)
     elif name == "/fork":
         if args:
             child = agent.session.fork(session_path(agent.project, args[0], existing=False))
@@ -218,14 +226,16 @@ async def run_session_command(agent, line, output):
             ]
         )
     elif name == "/memory":
-        if not args:
-            output(agent.memory.list() if getattr(agent, "memory", None) else [])
-        elif args[0] == "save" and len(args) == 3:
-            if busy or agent.permission_mode in {"plan", "dontAsk"}:
-                raise ValueError("Memory writes unavailable in the current state")
-            output(agent.memory.update(args[1], args[2]))
+        if getattr(agent, "memory", None) is None:
+            output("Memory is disabled.")
+        elif not args:
+            output(agent.memory.list())
+        elif args[0] == "save":
+            if len(args) != 3:
+                raise ValueError('Usage: /memory save <name> "<content>"')
+            output(agent.save_memory(args[1], args[2]))
         else:
-            output(agent.memory.search(" ".join(args)) if getattr(agent, "memory", None) else [])
+            output(agent.memory.search(" ".join(args)))
     elif name == "/skills":
         catalog = agent.skills.capture_catalog() if getattr(agent, "skills", None) else {}
         output(
@@ -271,14 +281,15 @@ async def run_session_command(agent, line, output):
     elif name == "/refresh":
         if getattr(agent, "skills", None) and hasattr(agent.skills, "_refresh"):
             agent.skills._refresh()
-        if getattr(agent, "memory", None) and hasattr(agent.memory, "_refresh"):
-            agent.memory._refresh()
+        memory = getattr(agent, "memory", None)
+        if memory is not None:
+            memory.refresh()
         if getattr(agent, "resources", None):
             agent.resources.refresh_project_rules()
         elif hasattr(agent, "context_manager") and hasattr(agent, "_system"):
             catalog = agent.skills.capture_catalog() if getattr(agent, "skills", None) else {}
             agent.context_manager.refresh(agent._system(catalog))
-        output("Refreshed skills and memory manifests.")
+        output("Refreshed skills and memory manifests." if memory is not None else "Refreshed skills.")
     elif name == "/skill-rollback":
         if not args:
             raise ValueError("Usage: /skill-rollback <skill_name> [version]")
@@ -341,8 +352,13 @@ async def run_session_command(agent, line, output):
         else:
             raise ValueError("No MCP manager available")
     elif name == "/help":
+        memory_usage = (
+            ' /memory [query | save name "content"];' if getattr(agent, "memory", None) else ""
+        )
         output(
-            "/steer text; /followup text; /cancel; /goal [text|pause|resume|complete]; /tree; /branch record; /fork name; /memory [query | save name \"content\"]; /skills; /skill-history name; /skill-rollback name version; /refresh; /usage; /mcp; /mcp-trust name; /quit"
+            "/steer text; /followup text; /cancel; /goal [text|pause|resume|complete]; /tree; "
+            f"/branch [record] [--no-summary]; /fork name;{memory_usage} /skills; /skill-history name; "
+            "/skill-rollback name version; /refresh; /usage; /mcp; /mcp-trust name; /quit"
         )
     else:
         raise ValueError(f"Unknown session command: {name}")
