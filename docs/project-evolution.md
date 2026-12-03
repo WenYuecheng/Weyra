@@ -15,6 +15,7 @@
 | **Phase 3 · 五语言编码评测冻结** | 2026-11-21 ~ 11-25 | PR `#1`–`#5` (`fe4e586` · `ed136fa` · `2d28829`) | 冻结 Aider Polyglot 五语言 168 有效配对评测（72.62% vs 65.48%，修复率 60.98% vs 50.41%，Token −13.66%）与离线复算脚本 |
 | **Phase 4 · 技能演进重构与只读审计** | 2026-11-26 ~ 11-29 | `d5f5c86` → `6cada82` → `139621c` | 引入固定版本 SkillOpt / SkillDiff 移植模块，收敛自研技能核心（−30.0%），落地 `**[FOCUS]**` 护栏、`/<skill-name>` 显式调用、验证错误隔离与 SQLite 只读轨迹审计 |
 | **Phase 5 · 分支摘要与记忆系统修复** | 2026-12-02 ~ 12-03 | `3a85c5b` · `d83755b` | 新增 `/branch` 离开路径摘要与恢复卡片，改进记忆召回、证据溯源、后台复盘与并发写入，并补齐终端取消和旧版读取兼容 |
+| **Phase 6 · 技能验证发布与先验识别** | 2026-12-03 | [`83785fe`](https://github.com/WenYuecheng/Weyra/commit/83785feb32995257ac4778cf6179be74c3e0bc84) | 固定维护目标和候选字节，收紧晋升门禁与发布恢复，加入有界决策历史和 SkillDiff 标注预览 |
 
 ---
 
@@ -94,15 +95,21 @@
 
 ---
 
+### Phase 6 · 技能验证发布与先验识别
+
+- **维护目标与决策历史。** 目标按显式 ID、实际使用快照、名称或别名、BM25 依次决议。用过的快照须与当前路径、版本、正文和资源散列匹配。维护模型只收到少量相关决策摘要，验证用例、产物和详细判词留在验证侧。 [目标决议](../weyra/skills.py) · [在线协调](../weyra/online_skill_evolution.py)
+- **验证与发布。** 验证运行固定清单和待发布字节。晋升要求选定指标和成功用例数同时提高，硬断言不能退化。验证缓存绑定模型端点与备用路由。发布记录区分每次尝试，同一项目的跨进程更新会先对账未完成的历史记录。 [验证门禁](../weyra/skill_judge.py) · [发布事务](../weyra/skill_evolution.py)
+- **先验识别。** SkillDiff 单独运行时按模型生成草稿并逐份评审，默认只生成可续跑的预览。`--apply` 可验证项目内技能。单技能 DeepSeek 试点跑通了识别和缓存，复核用例两版均通过，因此没有晋升。 [命令与试点](skill-evolution.md#单技能真实试点)
+
 ## 当前基线验收汇总
 
-当前公开回归套件包含 **7 个离线测试文件、63 项用例**。TUI 回归需要安装 `[tui]`。
+当前公开回归套件包含 **7 个离线测试文件、96 项用例**。TUI 回归需要安装 `[tui]`。
 
 - 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
 - 记忆上下文投影、脱敏、开关与压缩兼容回归（11 项）：[`tests/test_memory_context.py`](../tests/test_memory_context.py)
 - 记忆证据溯源、后台周期复盘与旧版读取回归（8 项）：[`tests/test_memory_capture.py`](../tests/test_memory_capture.py)
-- 技能发现、演进护栏与验证缓存回归（9 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
+- 技能发现、演进护栏、验证缓存、回滚归档及 SkillDiff 回归（42 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)
 

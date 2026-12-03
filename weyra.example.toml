@@ -36,6 +36,7 @@ summary_mode = "dsh_checkpoint"
 
 # 技能演进按项目启用。固定验证清单（validation_manifest）与编辑权限共同控制后台维护。
 # 可执行的确定性断言直接评分。主观 rubric 用例使用显式配置的 [routes.skill_judge]。
+# 独立运行 python -m weyra.skilldiff_offline 同样需要显式 skill_judge 路由。
 # [routes.skill_judge]
 # provider = "your-compatible-provider"
 # model = "your-judge-model"
@@ -50,6 +51,7 @@ summary_mode = "dsh_checkpoint"
 # lr_scheduler = "constant"   # constant | linear | cosine | autonomous
 # max_lr = 4
 # min_lr = 2
+# max_edit_bytes = 4096
 # gate_metric = "hard"        # hard | soft | mixed
 # 若启用了主观裁判路由，裁判模型计价同样必须在 pricing 中显式配置。
 

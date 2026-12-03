@@ -66,6 +66,9 @@ The modules under `weyra/skilldiff_vendor/` are ported from
 `LitaoGuo/How-Self-Evolution-Reshapes-Skills`,
 commit `db2cdbde29e752ebc9cc81817f17400b64056c40`:
 - `experiments/items.py`, `experiments/skilldiff.py`
+- Draft-only prompts, judgment parsing and prior coverage in
+  `experiments/generate.py`, `experiments/judge.py`, and `experiments/model.py`,
+  adapted in `weyra/skilldiff_vendor/prior.py`
 Source: https://github.com/LitaoGuo/How-Self-Evolution-Reshapes-Skills/tree/db2cdbde29e752ebc9cc81817f17400b64056c40
 
 MIT License
