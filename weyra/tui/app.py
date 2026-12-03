@@ -329,7 +329,10 @@ class WeyraTUIApp(App[None]):
 
         # 本地拦截处理斜杠命令或路由下发至服务层
         if text.startswith("/"):
-            await self._handle_slash_command(text)
+            if text.split(maxsplit=1)[0].lower() == "/branch":
+                self.run_worker(self._handle_slash_command(text))
+            else:
+                await self._handle_slash_command(text)
             return
 
         # 普通用户 Prompt 异步提交
@@ -384,9 +387,10 @@ class WeyraTUIApp(App[None]):
                 self.chat_view.add_user_message(line)
                 self.editor_area.on_submission_finished(success=True, is_command=False, submitted_text=line)
                 return True
-            if res.ok:
+            if res.ok or cmd == "/branch":
                 self.ui_state.apply_snapshot(await self.service.get_snapshot())
                 self.status_bar.update_status(self.ui_state)
+            if res.ok:
                 msg = res.message
                 if isinstance(res.data, dict) and "tokens" in res.data:
                     d = res.data
@@ -396,7 +400,6 @@ class WeyraTUIApp(App[None]):
                     content = res.data if isinstance(res.data, str) else json.dumps(res.data, ensure_ascii=False, indent=2, default=str)
                     msg = truncate_preview(content)[0]
                 if cmd in {"/branch", "/new", "/clear"}:
-                    self.ui_state.apply_snapshot(await self.service.get_snapshot())
                     await self.chat_view.reset()
                     history = await self.service.get_history()
                     self.chat_view.load_history_cards(history.cards)
@@ -587,10 +590,9 @@ class WeyraTUIApp(App[None]):
         2. 草稿清理（Draft Discard）：若系统处于空闲态且编辑器中有未发送的草稿文本，清空草稿文本并在底栏给出提示；
         3. 优雅退出（Graceful Exit）：若系统空闲且编辑器草稿已为空，执行完整的连接释放与终端退出流程。
         """
-        is_running = self.ui_state.activity not in {"idle", "closing", "closed"}
-        if is_running:
+        result = await self.service.cancel_turn()
+        if result.ok or self.ui_state.activity not in {"idle", "closing", "closed"}:
             self.footer_bar.set_hint("正在取消当前任务...")
-            await self.service.cancel_turn()
             return
 
         text = self.editor_area.get_text()

@@ -5,6 +5,7 @@ from .model_runtime import ModelRuntime
 from .state import RunContext
 from ..llm.providers import rendered_message_content
 from ..llm.types import Message, PreparedRequest, canonical
+from ..memory import memory_content_allowed
 
 
 _INSTRUCTIONS = (
@@ -43,4 +44,7 @@ async def summarize_branch(
         model, _INSTRUCTIONS, [message], purpose="compression", context_version=context_version,
         parameters={"max_output_tokens": output_limit},
     )
-    return summary_text(await runtime.complete(request, context)).strip()
+    summary = summary_text(await runtime.complete(request, context)).strip()
+    if not memory_content_allowed(summary):
+        raise ValueError("Branch summary did not pass content screening")
+    return summary

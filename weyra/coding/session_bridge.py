@@ -16,7 +16,6 @@ from pathlib import Path
 
 from weyra.contracts import Message, canonical
 from weyra.memory import MemoryRecord, MemoryStore, memory_content_allowed, render_memory
-from weyra.output import prune_tool_result, truncate_head
 
 
 _MEMORY_TOOLS = {"memory_search", "memory_save", "memory_delete"}
@@ -116,18 +115,11 @@ class ContextSessionBridge:
             if message.role == "tool" and name == "memory_search":
                 result = results.get(message.tool_call_id)
                 refs = result.get("memory_refs") if isinstance(result, dict) else None
-                blocks = (
-                    [self._current_memory(ref, records) if isinstance(ref, dict) else ""
-                     for ref in refs]
-                    if isinstance(refs, list) else None
-                )
-                content = _SEARCH_UNAVAILABLE
-                if blocks is not None and all(blocks):
-                    content = truncate_head("\n".join(blocks)).content
-                    # A later context reduction may already have pruned this exact result.
-                    if message.content == prune_tool_result(content):
-                        content = message.content
-                message = replace(message, content=content)
+                if not active or not isinstance(refs, list) or not all(
+                    isinstance(ref, dict) and self._current_memory(ref, records) for ref in refs
+                ):
+                    message = replace(message, content=_SEARCH_UNAVAILABLE)
+                # The accepted result already reflects Hook redaction and later pruning.
             elif message.role == "tool" and name in {"memory_save", "memory_delete"}:
                 # Older acknowledgements included the entire saved body. Only disclose
                 # a short status, or metadata from the current body-free receipt.

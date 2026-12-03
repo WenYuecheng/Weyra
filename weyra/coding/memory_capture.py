@@ -232,6 +232,7 @@ class MemoryCapture:
                 "content_hash": sha(content.replace("\r\n", "\n").replace("\r", "\n")),
             },
             checkpoint=True,
+            ignorable=True,
         )
         return self.agent.memory.update(
             name,
@@ -585,4 +586,4 @@ class MemoryCapture:
                 await ctx.close()
             finally:
                 if same_branch():
-                    session.append("memory_capture", audit, checkpoint=True)
+                    session.append("memory_capture", audit, checkpoint=True, ignorable=True)

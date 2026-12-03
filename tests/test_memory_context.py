@@ -2,6 +2,7 @@ import asyncio
 
 from weyra.coding.agent import CodingAgent
 from weyra.contracts import Message, ModelInfo, ModelResponse, ToolCall, Usage
+from weyra.core.hooks import HookResult, ToolResultHook
 from weyra.core.state import Budget
 from weyra.model_runtime import ModelRuntime, ProviderRegistry, ScriptedProvider
 from weyra.session_commands import run_session_command
@@ -86,6 +87,29 @@ def test_same_turn_delete_invalidates_auto_and_search_results(tmp_path):
             assert search_result.role == "tool"
             assert any(c.id == "search" for m in after.messages for c in m.tool_calls)
             assert any("old-release-marker" in m.content for m in agent.session.project())
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_memory_search_respects_tool_result_hook(tmp_path):
+    async def run():
+        agent, provider, _ = make_agent(tmp_path, [
+            response("", ToolCall("search", "memory_search", {"query": "deploy"})),
+            response("done"),
+        ])
+        try:
+            agent.memory.update("release", "deploy internal-marker")
+
+            def redact(result):
+                if result.tool_name == "memory_search":
+                    return HookResult(updated_result="Release detail redacted")
+
+            agent.hooks.register(ToolResultHook, redact)
+            await agent.run_once("Continue the investigation")
+            result, = [m for m in provider.requests[-1].messages if m.tool_call_id == "search"]
+            assert result.content == "Release detail redacted"
         finally:
             await agent.close()
 

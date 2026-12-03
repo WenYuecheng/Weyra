@@ -213,11 +213,19 @@ async def interactive(agent, inputs, display=None):
             show(f"Turn failed ({type(exc).__name__})")
             status = 1
 
+    async def switch_branch(line):
+        try:
+            await command(agent, line)
+        except (ValueError, RuntimeError) as error:
+            show(str(error))
+        except Exception as error:
+            show(f"Command failed ({type(error).__name__})")
+
     show("Weyra ready. /help for commands; /quit to exit.")
     while True:
         line = await inputs.queue.get()
         if line is None or line.strip() == "/quit":
-            if active and not active.done():
+            if active and not active.done() and (line is not None or not agent._branching):
                 agent.abort()
             break
         if not line.strip():
@@ -225,7 +233,11 @@ async def interactive(agent, inputs, display=None):
         try:
             skill_invocation = is_leading_skill_invocation(agent, line)
             if line.startswith("/") and not skill_invocation:
-                await command(agent, line)
+                if line.split(maxsplit=1)[0] == "/branch" and (active is None or active.done()):
+                    active = asyncio.create_task(switch_branch(line))
+                    await asyncio.sleep(0)
+                else:
+                    await command(agent, line)
                 if line.startswith("/followup ") and (active is None or active.done()):
                     active = asyncio.create_task(turn(None, queued=True))
                     await asyncio.sleep(0)

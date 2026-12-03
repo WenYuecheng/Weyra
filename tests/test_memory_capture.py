@@ -242,6 +242,34 @@ def test_default_interval_publishes_a_recallable_fact_in_a_new_session(tmp_path)
     asyncio.run(run())
 
 
+def test_memory_audit_events_are_optional_for_older_readers(tmp_path, monkeypatch):
+    from weyra import event_schema
+    from weyra.session import SessionStore
+
+    async def write():
+        agent, _ = make_agent(tmp_path, ModelResponse("Done"), provider_cls=CaptureProvider)
+        try:
+            agent.save_memory("timezone", "Use UTC in database records.")
+            agent._memory_capture.interval = 1
+            await agent.run_once("Use blue labels for logs.")
+            await agent.wait_for_memory_capture()
+            assert agent.session.latest("memory_write")["status"] == "accepted"
+            assert agent.session.latest("memory_capture")["saved_count"] == 1
+            return agent.session.session_id
+        finally:
+            await agent.close()
+
+    session_id = asyncio.run(write())
+    audit_kinds = {"memory_write", "memory_capture"}
+    monkeypatch.setattr(event_schema, "OWNED", event_schema.OWNED - audit_kinds)
+    session = SessionStore(project=tmp_path, session_id=session_id)
+    try:
+        assert not any(record["kind"] in audit_kinds for record in session.business_chain())
+        assert session.project()[-1].content == "Done"
+    finally:
+        session.close()
+
+
 def test_delegated_model_prompt_cannot_be_saved_as_direct_user_evidence(tmp_path):
     async def run():
         invented = "Use the invented queue setting."

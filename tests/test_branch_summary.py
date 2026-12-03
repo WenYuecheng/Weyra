@@ -5,11 +5,40 @@ import pytest
 
 from weyra.coding.agent import CodingAgent
 from weyra.llm.types import Message, ModelInfo, ModelResponse, ToolCall, Usage
+from weyra.main import InputCoordinator, interactive
 from weyra.model_runtime import ModelRuntime, ProviderRegistry, ScriptedProvider
 from weyra.presentation import project_raw_session_records
 from weyra.service import WeyraAppService
 from weyra.session import SessionError, SessionStore
 from weyra.session_commands import run_session_command
+
+
+class WaitingBranchProvider(ScriptedProvider):
+    def __init__(self):
+        super().__init__([ModelResponse("The lock failed", usage=Usage(20, 5))])
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def stream(self, request, context):
+        self.started.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        async for event in super().stream(request, context):
+            yield event
+
+
+def waiting_branch_runtime():
+    provider = WaitingBranchProvider()
+    registry = ProviderRegistry()
+    registry.register("offline", provider)
+    model = ModelInfo("offline", "summary", 32768, 512)
+    runtime = ModelRuntime(registry, {"main": model})
+    runtime.context_policy = {"headroom_tokens": 1024, "max_tokens": 512}
+    return runtime, provider
 
 
 def make_agent(project, *responses):
@@ -167,5 +196,79 @@ def test_invalid_model_summary_reports_fallback_and_creates_branch(tmp_path):
             assert agent.budget.calls == 1
         finally:
             await agent.close()
+
+    asyncio.run(run())
+
+
+def test_branch_summary_filters_recognizable_credentials_on_both_sides(tmp_path):
+    async def run():
+        private_note = "password=synthetic-secret-for-branch"
+        agent = make_agent(tmp_path, ModelResponse(private_note, usage=Usage(20, 5)))
+        try:
+            session = agent.session
+            target = session.leaf
+            session.add_message(Message("user", private_note))
+            session.add_message(Message("assistant", "The prior attempt timed out"))
+            _, note = await agent.branch_with_summary(target)
+            provider = agent.runtime.registry.get("offline")
+            request, = provider.requests
+            assert "The prior attempt timed out" in request.messages[0].content
+            assert private_note not in request.messages[0].content
+            assert "summary unavailable" in note.lower()
+            assert not any(r["kind"] == "branch_summary" for r in session.chain())
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_plain_cli_accepts_cancel_while_branch_summary_is_running(tmp_path, capsys):
+    async def run():
+        runtime, provider = waiting_branch_runtime()
+        agent = CodingAgent(tmp_path, runtime, enable_memory=False, enable_evolution=False)
+        inputs = InputCoordinator()
+        target = agent.session.leaf
+        agent.session.add_message(Message("assistant", "Prior attempt failed"))
+        cli = asyncio.create_task(interactive(agent, inputs))
+        try:
+            inputs.queue.put_nowait(f"/branch {target}")
+            await asyncio.wait_for(provider.started.wait(), timeout=2)
+            inputs.queue.put_nowait("/cancel")
+            await asyncio.wait_for(provider.cancelled.wait(), timeout=2)
+            assert not any(r["kind"] == "branch" for r in agent.session.records)
+        finally:
+            provider.release.set()
+            inputs.queue.put_nowait(None)
+            await asyncio.wait_for(cli, timeout=2)
+            await agent.close()
+
+    asyncio.run(run())
+    assert "Branch switch cancelled" in capsys.readouterr().out
+
+
+def test_tui_accepts_ctrl_c_while_branch_summary_is_running(tmp_path):
+    pytest.importorskip("textual")
+    from weyra.tui.app import WeyraTUIApp
+    from weyra.tui.widgets.editor import PromptEditor
+
+    async def run():
+        runtime, provider = waiting_branch_runtime()
+        service = WeyraAppService(
+            tmp_path, runtime_factory=lambda: runtime, enable_memory=False, enable_evolution=False,
+        )
+        app = WeyraTUIApp(service)
+        async with app.run_test() as pilot:
+            session = service.agent.session
+            target = session.leaf
+            session.add_message(Message("assistant", "Prior attempt failed"))
+            app.post_message(PromptEditor.Submitted(f"/branch {target}"))
+            await asyncio.wait_for(provider.started.wait(), timeout=2)
+            interrupt = asyncio.create_task(pilot.press("ctrl+c"))
+            try:
+                await asyncio.wait_for(provider.cancelled.wait(), timeout=2)
+                assert not any(r["kind"] == "branch" for r in session.records)
+            finally:
+                provider.release.set()
+                await interrupt
 
     asyncio.run(run())

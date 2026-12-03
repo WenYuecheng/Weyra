@@ -33,7 +33,7 @@ from .session_bridge import ContextSessionBridge, memory_reference
 from weyra.contracts import Message, ToolResult, ToolSpec, canonical, digest
 from weyra.skill_evolution import EvolutionStore
 from weyra.jobs import Jobs
-from weyra.memory import MemoryStore
+from weyra.memory import MemoryStore, memory_content_allowed
 from weyra.skills import SkillStore
 from weyra.frontmatter import atomic, reject_symlinks
 from weyra.mcp_client import MCPManager
@@ -860,7 +860,10 @@ class CodingAgent(AgentLoop):
         """Switch branches and return the new leaf and any summary status message."""
         self._ensure_branch_idle()
         source_leaf, history = self.session.branch_history(record_id)
-        history = self._context_session.summary_view(history)
+        history = [
+            message for message in self._context_session.summary_view(history)
+            if memory_content_allowed(message.content)
+        ]
         if not history:
             return self._switch_branch(record_id), None
         if self._memory_capture is not None:
