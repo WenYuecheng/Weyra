@@ -1,6 +1,6 @@
 """Partition a skill into the item types used in the paper.
 
-Ported verbatim from `LitaoGuo/How-Self-Evolution-Reshapes-Skills` (`experiments/items.py`,
+Adapted from `LitaoGuo/How-Self-Evolution-Reshapes-Skills` (`experiments/items.py`,
 MIT License) at commit `db2cdbde29e752ebc9cc81817f17400b64056c40`.
 """
 
@@ -17,6 +17,10 @@ def split_document(text):
     if not text.startswith("---"):
         return "", text
     lines = text.splitlines(keepends=True)
+    if lines[0].rstrip("\r\n") == "---":
+        for end, line in enumerate(lines[1:], 2):
+            if line.rstrip("\r\n") == "---":
+                return "".join(lines[:end]), "".join(lines[end:])
     end = 1
     while end < len(lines):
         content = lines[end].strip()

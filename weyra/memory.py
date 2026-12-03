@@ -10,8 +10,7 @@ import re
 import stat
 import unicodedata
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +18,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from xml.sax.saxutils import escape
 
 from . import frontmatter
-from .frontmatter import atomic, reject_symlinks, sha
+from .frontmatter import file_lock, atomic, reject_symlinks, sha
 
 MEMORY_MAX_BYTES = 60 * 1024
 _MEMORY_ITEM_MAX_BYTES = 4096
@@ -206,39 +205,9 @@ class MemoryStore:
         self._closed = False
         self._ensure_fresh()
 
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        """将读修复和写事务串行化，锁文件在原子替换文件时保持稳定。"""
-        path = self.root / ".memory.lock"
-        reject_symlinks(path)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags | getattr(os, "O_BINARY", 0), 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError("Memory lock must be a regular file")
-            if os.name == "nt":
-                import msvcrt
-                import time
-
-                while True:
-                    try:
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError as error:
-                        if error.errno != errno.EACCES:
-                            raise
-                        time.sleep(0.025)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if os.name == "nt":
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        finally:
-            os.close(fd)
+    def _locked(self):
+        """Serialize memory reads and writes through the stable lock file."""
+        return file_lock(self.root / ".memory.lock")
 
     def _path(self, name: str) -> Path:
         if not _valid_name(name):

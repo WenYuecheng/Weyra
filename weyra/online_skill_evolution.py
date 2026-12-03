@@ -39,8 +39,9 @@ Actions:
 - Supported edit fields: `op` (one of `append`, `insert_after`, `replace`, `delete`), `target` (exact unique substring in current body; required for `replace`/`delete`, optional anchor for `insert_after`), `content` (new text; required for `append`/`insert_after`/`replace`).
 - Respect `edit_budget`: propose at most `edit_budget` edits in `edits`.
 - Inspect `evidence.trace_summary` (`tool_calls`, `error_tools`, `retry_count`, `turn_state`) to diagnose missing checks or ordering errors.
-- Preserve every expert item listed in `focus_items` (`**[FOCUS]**` clauses) unless replacement is strictly proven necessary.
-- Avoid repeating failed edit directions listed in `rejected_edits`.
+- Preserve the exact text and markers of every expert item listed in `focus_items`.
+- Treat decision history as evidence. Preserve successful approaches where applicable.
+- If new evidence addresses a past rejection, propose a revised edit scoped to the current target and explain what changed.
 3. Discard when no durable reusable change is needed:
 {"action":"discard","reason":"No durable reusable change is supported."}
 """
@@ -52,27 +53,10 @@ class OnlineSkillEvolution:
     def _schedule_evolution(self, window):
         """调度一次异步后台技能演化任务。"""
         evidence = copy.deepcopy(window)
-        catalog = self.skills.capture_catalog()
-        explicit_id = evidence.get("skill_id")
-        used_ids = tuple(dict.fromkeys(evidence.get("used_skill_ids", ())))
-
-        target = None
-        resolution = {"source": "none", "reason": "not_found", "candidates": []}
-        if explicit_id is not None:
-            if explicit_id in catalog:
-                target = catalog[explicit_id]
-                resolution = {"source": "explicit_id", "reason": "resolved", "candidates": [target.name]}
-            else:
-                resolution = {"source": "explicit_id", "reason": "not_found", "candidates": []}
-        elif len(used_ids) == 1 and used_ids[0] in catalog:
-            target = catalog[used_ids[0]]
-            resolution = {"source": "used_ids", "reason": "resolved", "candidates": [target.name]}
-        elif len(used_ids) > 1:
-            resolution = {
-                "source": "used_ids",
-                "reason": "ambiguous",
-                "candidates": [k for k in used_ids if k in catalog],
-            }
+        resolved = self.evolution.resolve_maintenance(evidence)
+        target = resolved.target
+        resolution = {"source": resolved.source, "reason": resolved.reason,
+                      "candidates": [entry.name for entry in resolved.candidates]}
 
         event_id = new_id()
 
@@ -85,20 +69,20 @@ class OnlineSkillEvolution:
             )
             started = time.monotonic()
 
-            async def propose(_):
-                if resolution["reason"] == "ambiguous":
-                    return {"action": "discard", "reason": "Multiple skills activated; abstaining"}
-                edit_budget = self.evolution.current_edit_budget(target.name) if target else 1
+            async def propose(window):
+                prepared = window["_maintenance"]
+                target = prepared["target"]
+                catalog = prepared["catalog"]
                 data = {
-                    "evidence": evidence,
+                    "evidence": {key: value for key, value in evidence.items() if key != "used_skill_snapshots"},
                     "available_skills": [
                         {"name": s.name, "description": s.description}
-                        for _, s in sorted(catalog.items())[:10]
+                        for s in [entry for _, entry in sorted(catalog.items()) if entry.model_invocable][:10]
                     ],
                     "target": asdict_snapshot(target) if target else None,
                     "focus_items": list(target.focus_items) if target else [],
-                    "edit_budget": edit_budget,
-                    "rejected_edits": self.evolution.rejected_edits_prompt(target.name) if target else "",
+                    "edit_budget": prepared["edit_budget"],
+                    "decision_history": self.evolution.decision_history_prompt(target, evidence) if target else "",
                 }
                 model = self.runtime.routes.get("evolution", self.runtime.resolve("main"))
                 request = PreparedRequest(
@@ -131,6 +115,11 @@ class OnlineSkillEvolution:
                     validation_gate=self.evolution_validation_gate,
                     run_context=ctx,
                 )
+                report = result.pop("validation_report", None)
+                if report is not None:
+                    result["validation_summary"] = {
+                        key: report[key] for key in ("reason", "gate_action", "old", "candidate") if key in report
+                    }
                 result.update(
                     elapsed_seconds=time.monotonic() - started,
                     accounted_tokens=self.budget._scopes[ctx.budget_scope]["tokens"],
@@ -143,7 +132,7 @@ class OnlineSkillEvolution:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                err_data = {"status": "failed", "error": type(error).__name__}
+                err_data = {"status": "failed", "event_id": event_id, "error": type(error).__name__}
                 self.session.append("evolution_result", err_data, True)
                 if self.on_event:
                     res = self.on_event("skill_evolution_end", err_data)

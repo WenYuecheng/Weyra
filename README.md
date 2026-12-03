@@ -87,6 +87,8 @@ weyra "阅读项目并总结核心执行链路" --project .
 
 将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护按项目启用，使用固定验证集和具备编辑权限的会话。配置及技能目录示例见[运行与复现](docs/skill-evolution.md#运行与复现)、[路由模板](weyra.example.toml)和[环境变量模板](.env.example)。
 
+可以独立运行 `python -m weyra.skilldiff_offline`，用 `main` 和显式 `skill_judge` 路由生成专家条款标注预览。缓存支持续跑。添加 `--apply` 后，项目内技能的标注候选须通过固定验证清单才会发布。[命令与试点记录](docs/skill-evolution.md#离线-skilldiff-先验识别)
+
 | 常用操作 | 入口 |
 | --- | --- |
 | 发送 / 换行（TUI） | `Enter` / `Shift+Enter` |

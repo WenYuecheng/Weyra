@@ -1,6 +1,6 @@
 # Weyra 技能演进技术报告与评测
 
-**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **技能运行机制** 含 2026-11-29 的调用与验证修正 [`139621c`](https://github.com/WenYuecheng/Weyra/commit/139621c33b2de63f3776c60481fbf75283c21b84)
+**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **运行机制更新** 2026-12-03
 
 分支摘要、项目记忆与当前工程回归见[项目演进与更新报告](project-evolution.md)。
 
@@ -18,6 +18,7 @@
 | 11 月 26 日 · 增加演进护栏 | 在原有重放之上引入专家锚点、被拒编辑记录、无技能创建对照和 SQLite 只读轨迹审计，加入故障注入与 30 轮离线测试。 | [过渡版 `d5f5c86`](https://github.com/WenYuecheng/Weyra/commit/d5f5c865334ef99b4040476a142d62fa4cdd5847) |
 | 11 月 27 日 · 统一调用与演进实现 | 引入 SkillOpt 和 SkillDiff 的固定版本实现，统一模型加载、用户显式调用、结构化编辑、验证评分与发布记录。 | [重构 `6cada82`](https://github.com/WenYuecheng/Weyra/commit/6cada822fb48d6c1e1fd0f93266c7f77ba087019) · [配置同步 `50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) |
 | 11 月 29 日 · 修正交互调用与验证缓存 | CLI 与 TUI 将行首技能调用提交为用户任务。单用例执行异常会暂停晋升，后续验证仍可复用其他已完成用例的结果。 | [修正 `139621c`](https://github.com/WenYuecheng/Weyra/commit/139621c33b2de63f3776c60481fbf75283c21b84) |
+| 12 月 3 日 · 绑定验证与待发布版本 | 维护固定目标身份和编辑预算，验证与发布共用候选文件字节，增加决策历史与可单独运行的 SkillDiff 先验识别。 | [项目演进第 6 阶段](project-evolution.md#phase-6--技能验证发布与先验识别) |
 
 ### 新旧机制对照
 
@@ -70,11 +71,27 @@ flowchart TD
 
 ### 有界编辑、专家条款与发布
 
-当演进启用且会话具备编辑权限，后续输入与上一轮交互形成反馈窗口，记录实际用到的技能及工具失败摘要。维护模型接收现行正文、内容哈希、`edit_budget`、`focus_items` 和近期被拒编辑。操作使用 `append`、`insert_after`、`replace`、`delete`，可用 `constant`、`linear`、`cosine` 或 `autonomous` 调整每次允许的编辑条数。现有技能的后台候选在验证之前须通过专家条款文本保留检查，标注根据提供的模型先验文本计算词法覆盖，可用 `annotate_skilldiff()` 写入 `**[FOCUS]**`。 [后台协调](../weyra/online_skill_evolution.py) · [存储与保护](../weyra/skill_evolution.py) · [SkillOpt](https://doi.org/10.48550/arXiv.2605.23904) · [SkillDiff](https://arxiv.org/abs/2611.25534)
+当演进启用且会话具备编辑权限，后续输入与上一轮交互形成反馈窗口。维护目标按显式 ID、实际使用快照、名称或别名、BM25 依次决议。系统核对已使用版本及资源散列，强证据失效或多候选时弃权。正常运行中的 Agent 根据技能摘要与任务选择 `skill` 工具。维护模型收到宿主锁定的目标和编辑预算，使用现有 SkillOpt 补丁原语，超出条数或每条 `target` 加 `content` 的字节限额会在沙箱验证前被拒绝。默认单条上限 4 KiB，可用 `[skill_evolution].max_edit_bytes` 调整。 [运行时披露](../weyra/coding/lifecycle.py) · [后台协调](../weyra/online_skill_evolution.py) · [SkillOpt](https://doi.org/10.48550/arXiv.2605.23904)
 
-验证在独立临时工作区以受限工具重跑同一清单。当前版是更新的参照，新建技能用无技能分支作参照。固定产物可按文本、JSON 内容或 JSON 子集验证，同时检查输入保护、产物路径、轮次完成与技能加载。确定性用例直接评分。需要主观评分时通过显式 `skill_judge` 路由提交匿名 A/B 与 B/A，结论不一致的用例弃权。可复用的验收结果按技能、资源、用例和路由配置计算缓存指纹。执行异常记录在当次验证报告中，并暂停晋升。下一次验证重跑异常用例，复用已完成的验收结果。候选进入发布时再次检查正文和资源快照，写入版本与审计记录。 [验证器与缓存](../weyra/skill_judge.py) · [分数准入](../weyra/skillopt_vendor/gate.py) · [换序评审研究](https://doi.org/10.48550/arXiv.2306.05685)
+已标记的专家条款按精确技能路径记录在发布审计中。列表内联标记和段落、代码块、表格前的独立标记都会被识别。候选与回滚同时保留条款内容和标记。决策历史复用现有证据、提议、验证和终态文件，按问题相关度至多回流 4 条、合计 2 KiB，包括已经落盘的成功修改与可修正的失败经验。优化器在原来的单次请求中收到修改摘要和汇总指标，留出题目、产物和详细判词保存在验证侧。 [存储与保护](../weyra/skill_evolution.py) · [SkillHone 第 2.3 节](https://arxiv.org/html/2606.08671v4#S2.SS3)
 
-Weyra 的集成工作集中在从任务事件提取证据、固定候选身份、在共同预算下验证，以及保证落盘后的版本可恢复。发布先记录 `prepared` 再原子替换文件。启动时按现存内容指纹修复确认已发布的记录，或将中断与冲突写成明确状态。回滚读取归档正文并以新版本发布。`audit_session_db()` 通过 SQLite `mode=ro` 输出目录暴露、按任务召回、激活及显式调用，并统计工具错误、编辑后的检查信号和未闭合操作。审计对执行行为计数，任务质量由独立测试或产物断言判定。 [发布与恢复](../weyra/skill_evolution.py) · [只读审计](../weyra/trace_audit.py) · [第三方版本与许可证](../THIRD_PARTY_NOTICES.md)
+验证在独立临时工作区用同一冻结清单和准备好的文件字节运行两臂。确定性用例直接评分，主观用例通过显式 `skill_judge` 路由比较匿名 A/B 与 B/A，结论不一致时弃权。验证缓存绑定文件、用例、模型端点和路由配置。自动晋升要求选定指标和成功数同时提升，硬失败总数和逐题数量均不得上升，已经通过的具名硬断言不得退化。验证报告绑定提议、两臂文件、资源和清单散列。发布先记 `prepared`，复查精确路径、基础版本和资源，再原子写入已验证的字节。恢复按实际文件散列和尝试 ID 补齐已发布记录，后续发布先对账未完成记录。直接编辑过的同版本基线按内容散列另存，原版本归档供回滚使用。回滚核验已记录的归档散列和 FOCUS 基线。 [验证器与缓存](../weyra/skill_judge.py) · [发布与恢复](../weyra/skill_evolution.py) · [换序评审研究](https://doi.org/10.48550/arXiv.2306.05685)
+
+### 离线 SkillDiff 先验识别
+
+```bash
+python -m weyra.skilldiff_offline --project . --skill report-writing --topic 'formal progress reports'
+```
+
+命令独立于会话后台维护运行，会调用配置的模型。`main` 从主题生成 10 份草稿，显式配置的 `skill_judge` 逐份批量判定原文条目。只有 `SAME` 算覆盖，零覆盖才新增标记。首次顺利完成需 20 次识别请求，生成与评审按样本缓存并支持续跑。更换模型或服务端点会使用新的缓存。默认生成预览文件并返回路径。使用 `--apply` 时，项目内已有技能的标注候选须走 `validation_manifest`。原有人工标记继续受保护，在线维护本身没有额外的先验识别请求。 [命令入口](../weyra/skilldiff_offline.py) · [上游语义判定](https://arxiv.org/html/2611.25534v1)
+
+Weyra 的技能召回使用本地 BM25 及中文单字、相邻双字滑窗。BGE-M3 的 Sparse 模式用模型生成稀疏词项权重。SkillDiff 的语义判定用于离线识别专家条款，属于文档标注流程。 [Weyra 分词与排序](../weyra/frontmatter.py) · [BGE-M3 模型卡](https://huggingface.co/BAAI/bge-m3)
+
+### 单技能真实试点
+
+2026-12-03 的本地试点用公开 `audit-ledger-sop` 的临时副本和 `deepseek-flash` 完成识别。10 份草稿和 10 份有效标签共用了 23 次物理请求，其中两次截断，一份有效判定在输出设置变化后重跑。配置相同的缓存复跑调用模型 0 次。预览保留 2 条原有 FOCUS，新增 5 条。对 DeepSeek 思考协议，识别命令在评审路由声明为非推理时显式关闭默认思考。 [公开样例](../benchmarks/skills_eval/run_benchmark.py) · [DeepSeek 思考模式文档](https://api-docs.deepseek.com/guides/thinking_mode/)
+
+发布验证首次在 24 次请求的预算上限暂缓。随后用同一发布入口对一条固定用例做复核，共 10 次请求，旧版和候选版均通过 1/1，硬失败均为 0。门禁以 `no_validation_gain` 拒绝晋升，临时副本仍保留原版本。脚本模型的独立回归覆盖了有增益时的发布路径。
 
 ## 评测结果
 

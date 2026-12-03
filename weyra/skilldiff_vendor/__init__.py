@@ -1,7 +1,7 @@
 """SkillDiff 专家非先验知识原位标注开源复用包 (Vendored MIT Modules from `How-Self-Evolution-Reshapes-Skills`).
 
 【架构定位】
-本子包原样移植自开源研究项目 `LitaoGuo/How-Self-Evolution-Reshapes-Skills`（MIT License，
+本子包移植自开源研究项目 `LitaoGuo/How-Self-Evolution-Reshapes-Skills`（MIT License，
 commit `db2cdbde29e752ebc9cc81817f17400b64056c40`），用于解决多轮技能演进中模型不断向自身先验坍缩、
 悄然删掉原始专家非先验知识的问题。
 

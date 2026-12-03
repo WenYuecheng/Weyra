@@ -179,6 +179,7 @@ class CodingAgent(AgentLoop):
                 lr_scheduler=evolution_config.get("lr_scheduler", "constant"),
                 max_lr=evolution_config.get("max_lr", 4),
                 min_lr=evolution_config.get("min_lr", 2),
+                max_edit_bytes=evolution_config.get("max_edit_bytes", 4096),
                 gate_metric=evolution_config.get("gate_metric", "hard"),
             )
             self.jobs = jobs or Jobs(self.project)
@@ -526,6 +527,7 @@ class CodingAgent(AgentLoop):
                     "version": snapshot.version,
                     "resources": list(snapshot.resources),
                     "content_hash": snapshot.content_hash,
+                    "skill_identity": snapshot.identity(),
                 },
             )
 

@@ -34,8 +34,9 @@ from .frontmatter import reject_symlinks
 from .runtime_state import BudgetExceeded, RunContext
 from .skillopt_vendor.gate import GateMetric, evaluate_gate
 from .skillopt_vendor.types import RolloutResult
+from .skills import read_skill_resource
 
-EXECUTOR_VERSION = "skillopt-sandbox-v1"
+EXECUTOR_VERSION = "skillopt-sandbox-v2"
 JUDGE_MAX_OUTPUT = 512
 MAX_CACHE_ENTRIES = 64
 MAX_CACHE_BYTES = 2_000_000
@@ -48,8 +49,9 @@ class SkillJudge:
     仅在验证集包含主观 `rubric` 用例时实例化；要求显式独立的 `skill_judge` 路由且禁止 fallback。
     """
 
-    def __init__(self, runtime, budget, session=None):
+    def __init__(self, runtime, budget, session=None, *, private=False):
         self.runtime, self.budget, self.session = runtime, budget, session
+        self.private = private
         routes = getattr(runtime, "routes", {})
         model = routes.get("skill_judge") if isinstance(routes, dict) else None
         if model is None or not getattr(model, "model_id", None):
@@ -151,9 +153,11 @@ class SkillJudge:
                 temporary[0].cleanup()
 
     def _context(self, context):
-        session = self.session or getattr(context, "session", None) or getattr(self.budget, "_journal", None)
+        session = None if self.private else (
+            self.session or getattr(context, "session", None) or getattr(self.budget, "_journal", None)
+        )
         project = getattr(context, "project", None) or getattr(session, "project_path", None)
-        if project is not None:
+        if not self.private and project is not None:
             return Path(project), session, self.budget, None
         holder = tempfile.TemporaryDirectory(prefix="weyra-skill-judge-")
         from .session import SessionStore
@@ -243,7 +247,13 @@ class SkillValidationGate:
         gate_metric: GateMetric = "hard",
         mixed_weight: float = 0.5,
     ):
-        self.runtime, self.budget, self.session = runtime, budget, session
+        self.runtime, self.budget, self.session = copy.copy(runtime), budget, session
+        self.runtime.routes = dict(runtime.routes)
+        self.runtime.route_parameters = copy.deepcopy(runtime.route_parameters)
+        self.runtime.fallbacks = copy.deepcopy(runtime.fallbacks)
+        self.runtime.fallback_parameters = copy.deepcopy(runtime.fallback_parameters)
+        self.runtime.inherited_purposes = set(runtime.inherited_purposes)
+        self.runtime.context_policy = copy.deepcopy(getattr(runtime, "context_policy", None))
         self.gate_metric: GateMetric = gate_metric
         self.mixed_weight = mixed_weight
         if isinstance(manifest, (str, os.PathLike)):
@@ -252,23 +262,36 @@ class SkillValidationGate:
             self.manifest = copy.deepcopy(manifest)
         else:
             raise TypeError("Validation manifest must be a path or mapping")
-        self.cases = _manifest_cases(self.manifest)
-        if not self.cases:
+        cases = _manifest_cases(self.manifest)
+        if not cases:
             raise ValueError("Validation manifest must include at least one fixed case")
+        if len({case["id"] for case in cases}) != len(cases):
+            raise ValueError("Validation case IDs must be unique")
         default_rubric = str(self.manifest.get("rubric", "")).strip()
-        needs_judge = any(
-            not _is_deterministic_case({**({"rubric": default_rubric} if default_rubric else {}), **c})
-            for c in self.cases
-        )
-        self.judge = SkillJudge(runtime, budget, session) if needs_judge else None
+        if default_rubric:
+            cases = [{"rubric": default_rubric, **case} for case in cases]
+        # Use the serialized snapshot pattern from Weyra's historical ReplayWindow.
+        self._cases_json = json.dumps(cases, ensure_ascii=False, sort_keys=True)
+        self.manifest_hash = _digest(cases)
+        needs_judge = any(not _is_deterministic_case(case) for case in cases)
+        self.judge = SkillJudge(self.runtime, budget, session, private=True) if needs_judge else None
         self._best_by_skill: dict[str, tuple[str, float, int]] = {}
         self._step_by_skill: dict[str, int] = {}
+
+    @property
+    def cases(self) -> list[dict]:
+        """Expose a private copy of the frozen validation cases."""
+        return json.loads(self._cases_json)
 
     async def __call__(self, old, candidate, context=None) -> dict:
         return await self.evaluate(old, candidate, context=context)
 
     async def evaluate(self, old, candidate, context=None) -> dict:
         """在隔离沙箱执行留出验证集，结合基线缓存与 `SkillOpt` `evaluate_gate` 做出准入裁决。"""
+        for snapshot in (old, candidate):
+            if hashlib.sha256(snapshot.raw).hexdigest() != snapshot.content_hash:
+                raise ValueError("Skill snapshot bytes do not match its digest")
+        cases = self.cases
         step = self._step_by_skill.get(candidate.name, 0) + 1
         self._step_by_skill[candidate.name] = step
 
@@ -282,9 +305,7 @@ class SkillValidationGate:
         used_judge = False
         execution_failed = False
 
-        default_rubric = str(self.manifest.get("rubric", "")).strip()
-        for case in self.cases:
-            effective_case = {**({"rubric": default_rubric} if default_rubric else {}), **case}
+        for effective_case in cases:
             arm_results = {}
             for arm, snap in (("old", old), ("candidate", candidate)):
                 key = _cache_key(self.runtime, snap, effective_case)
@@ -300,8 +321,9 @@ class SkillValidationGate:
                     cache_stats["misses"] += 1
                     entries.pop(key, None)
                     try:
-                        result = await self._execute_case(snap, effective_case, context=context)
+                        result = await self._execute_case(snap, copy.deepcopy(effective_case), context=context)
                     except BudgetExceeded:
+                        _save_cache(path, entries)
                         raise
                     except Exception as exc:
                         execution_failed = True
@@ -331,26 +353,30 @@ class SkillValidationGate:
                 if self.judge is None:
                     raise ValueError("Rubric case requires explicit skill_judge route")
                 used_judge = True
-                judgment = await self.judge.compare(
-                    {
-                        "prompt": effective_case["prompt"],
-                        "rubric": effective_case.get("rubric", ""),
-                        "files": effective_case["files"],
-                    },
-                    {"final": old_res["final"], "artifacts": old_res["artifacts"]},
-                    {"final": cand_res["final"], "artifacts": cand_res["artifacts"]},
-                    context=context,
-                )
+                try:
+                    judgment = await self.judge.compare(
+                        {
+                            "prompt": effective_case["prompt"],
+                            "rubric": effective_case.get("rubric", ""),
+                            "files": effective_case["files"],
+                        },
+                        {"final": old_res["final"], "artifacts": old_res["artifacts"]},
+                        {"final": cand_res["final"], "artifacts": cand_res["artifacts"]},
+                        context=context,
+                    )
+                except BudgetExceeded:
+                    _save_cache(path, entries)
+                    raise
                 old_soft = float(judgment["soft"]["old"])
                 cand_soft = float(judgment["soft"]["candidate"])
                 old_hard = 1.0 if (old_res["passed"] and judgment["preferred"] == "old") else 0.0
                 cand_hard = 1.0 if (cand_res["passed"] and judgment["preferred"] == "candidate") else 0.0
 
-            old_rollouts.append(RolloutResult(id=case["id"], hard=old_hard, soft=old_soft))
-            cand_rollouts.append(RolloutResult(id=case["id"], hard=cand_hard, soft=cand_soft))
+            old_rollouts.append(RolloutResult(id=effective_case["id"], hard=old_hard, soft=old_soft))
+            cand_rollouts.append(RolloutResult(id=effective_case["id"], hard=cand_hard, soft=cand_soft))
             per_case.append(
                 {
-                    "id": case["id"],
+                    "id": effective_case["id"],
                     "old": old_res,
                     "candidate": cand_res,
                     "judge": judgment,
@@ -358,7 +384,7 @@ class SkillValidationGate:
             )
 
         _save_cache(path, entries)
-        n = len(self.cases)
+        n = len(cases)
         old_hard_avg = sum(r.hard for r in old_rollouts) / n
         old_soft_avg = sum(r.soft for r in old_rollouts) / n
         cand_hard_avg = sum(r.hard for r in cand_rollouts) / n
@@ -386,14 +412,14 @@ class SkillValidationGate:
             mixed_weight=self.mixed_weight,
         )
 
-        # 额外零退化保护：即使总均分上升，也不允许候选引入新的硬执行失败或单题硬退化
-        per_case_hard_regression = any(
-            row["candidate"]["hard_failures"] > row["old"]["hard_failures"]
-            for row in per_case
-        )
-        hard_regression = cand_hard_failures > old_hard_failures or per_case_hard_regression
-        approved = gate_res.action in {"accept_new_best", "accept"} and not (
-            hard_regression or execution_failed
+        old_successes = sum(r.hard == 1.0 for r in old_rollouts)
+        candidate_successes = sum(r.hard == 1.0 for r in cand_rollouts)
+        hard_regression = cand_hard_failures > old_hard_failures or has_hard_regression(per_case)
+        approved = (
+            gate_res.action in {"accept_new_best", "accept"}
+            and candidate_successes > old_successes
+            and not hard_regression
+            and not execution_failed
         )
         if approved:
             self._best_by_skill[candidate.name] = (
@@ -404,6 +430,9 @@ class SkillValidationGate:
 
         return {
             "approved": approved,
+            "manifest_hash": self.manifest_hash,
+            "baseline": old.identity(),
+            "candidate_identity": candidate.identity(),
             "gate_action": gate_res.action if approved else "reject",
             "execution_failed": execution_failed,
             "reason": (
@@ -421,14 +450,14 @@ class SkillValidationGate:
                 "hard": old_hard_avg,
                 "soft": old_soft_avg,
                 "score": old_score,
-                "successes": sum(1 for r in old_rollouts if r.hard == 1.0),
+                "successes": old_successes,
                 "hard_failures": old_hard_failures,
             },
             "candidate": {
                 "hard": cand_hard_avg,
                 "soft": cand_soft_avg,
                 "score": gate_res.current_score if approved else select_gate_score(cand_hard_avg, cand_soft_avg, self.gate_metric, self.mixed_weight),
-                "successes": sum(1 for r in cand_rollouts if r.hard == 1.0),
+                "successes": candidate_successes,
                 "hard_failures": cand_hard_failures,
             },
             "best_score": self._best_by_skill.get(candidate.name, (old.body, best_score, best_step))[1],
@@ -446,7 +475,7 @@ class SkillValidationGate:
                 "passed": False,
                 "reason": "unsupported_fork_skill",
             }
-        is_null = bool(getattr(snapshot, "metadata", {}).get("__null_baseline__"))
+        is_null = snapshot.metadata.get("__null_baseline__") is True
         from .agent import Agent
 
         root = Path(tempfile.mkdtemp(prefix="weyra-skill-case-"))
@@ -455,6 +484,7 @@ class SkillValidationGate:
                 _write_fixture(root, relative, content)
             _write_skill(root, snapshot)
             runtime = copy.copy(self.runtime)
+            runtime.routes = dict(self.runtime.routes)
             runtime.mcp_servers = {}
             agent = Agent(
                 root,
@@ -487,12 +517,25 @@ class SkillValidationGate:
                     r["kind"] == "tool_result"
                     and r["data"].get("name") == "skill"
                     and r["data"].get("status") == "success"
+                    and (r["data"].get("structured") or {}).get("content_hash") == snapshot.content_hash
+                    or r["kind"] == "message"
+                    and r["data"].get("source") == "skill_invocation"
+                    and (r["data"].get("provider_data") or {}).get("content_hash") == snapshot.content_hash
                     for r in agent.session.records
                 )
             finally:
                 await agent.close(close_runtime=False)
 
             actual_files = _safe_files(root)
+            try:
+                final_skill = agent.skills.capture_catalog().get(snapshot.name)
+                bundle_unchanged = (
+                    final_skill is None if is_null else
+                    final_skill is not None and final_skill.content_hash == snapshot.content_hash
+                    and final_skill.resources == snapshot.resources
+                )
+            except (OSError, ValueError):
+                bundle_unchanged = False
             constraints = case.get("hard_constraints", {})
             writable = set(constraints.get("writable_input_paths", []))
             protected_paths = (set(case["files"]) - writable) | set(
@@ -537,6 +580,7 @@ class SkillValidationGate:
                     )
                     for rel, content in expected.items()
                 )
+            expected_artifacts_passed = artifacts_ok
             if case.get("output_mode") == "text":
                 artifacts_ok = artifacts_ok and isinstance(final, str) and bool(final.strip())
             hard_checks = [
@@ -545,7 +589,10 @@ class SkillValidationGate:
                 {"name": "no_extra_outputs", "passed": generated <= allowed_outputs},
                 {"name": "complete_run", "passed": state == "completed"},
                 {"name": "skill_loaded", "passed": loaded},
+                {"name": "skill_bundle_unchanged", "passed": bundle_unchanged},
             ]
+            if expected or semantic_spec:
+                hard_checks.append({"name": "expected_artifacts", "passed": expected_artifacts_passed})
             failures = sum(not item["passed"] for item in hard_checks)
             return {
                 "final": final,
@@ -556,6 +603,19 @@ class SkillValidationGate:
             }
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+def _failed_checks(result: dict) -> set[str]:
+    return {check["name"] for check in result.get("hard_checks", ()) if not check["passed"]}
+
+
+def has_hard_regression(per_case: list[dict]) -> bool:
+    """Detect an increase in failures or a newly failed named assertion."""
+    return any(
+        row["candidate"]["hard_failures"] > row["old"]["hard_failures"]
+        or not _failed_checks(row["candidate"]) <= _failed_checks(row["old"])
+        for row in per_case
+    )
 
 
 def _digest(value) -> str:
@@ -569,17 +629,33 @@ def _digest(value) -> str:
 
 
 def _cache_key(runtime, snapshot, case: dict) -> str:
+    models = list(runtime.routes.values())
+    models.extend(model for chain in runtime.fallbacks.values() for model in chain)
+    endpoints = {}
+    for model in models:
+        provider = runtime.registry.get(model.provider_id)
+        endpoint = getattr(provider, "endpoint_identity", None)
+        if callable(endpoint):
+            identity = endpoint(model)
+            endpoints[model.provider_id] = (identity["protocol"], identity["endpoint_fingerprint"])
     return _digest(
         {
             "executor": EXECUTOR_VERSION,
             "skill_hash": snapshot.content_hash,
-            "null_baseline": bool(getattr(snapshot, "metadata", {}).get("__null_baseline__")),
+            "null_baseline": snapshot.metadata.get("__null_baseline__") is True,
             "name": snapshot.name,
             "body": snapshot.body,
             "resources": dict(getattr(snapshot, "resources", {})),
             "case": case,
             "routes": getattr(runtime, "routes", {}),
             "parameters": getattr(runtime, "route_parameters", {}),
+            "fallbacks": {
+                purpose: [(model, runtime.parameters_for(purpose, model)) for model in models]
+                for purpose, models in runtime.fallbacks.items()
+            },
+            "context_policy": getattr(runtime, "context_policy", None),
+            "argument_retries": runtime.argument_retries,
+            "endpoints": endpoints,
         }
     )
 
@@ -748,7 +824,7 @@ def _write_fixture(root: Path, relative: str, content: str) -> None:
 
 
 def _write_skill(root: Path, snapshot) -> None:
-    if getattr(snapshot, "metadata", {}).get("__null_baseline__"):
+    if snapshot.metadata.get("__null_baseline__") is True:
         return
     name = getattr(snapshot, "name", None)
     body = getattr(snapshot, "body", None)
@@ -758,23 +834,11 @@ def _write_skill(root: Path, snapshot) -> None:
         raise ValueError("Skill snapshot name must be a single path component")
     path = _safe_path(root, f".weyra/skills/{name}/SKILL.md")
     path.parent.mkdir(parents=True, exist_ok=True)
-    description = json.dumps(str(getattr(snapshot, "description", "")), ensure_ascii=False)
-    when_to_use = json.dumps(str(getattr(snapshot, "when_to_use", "")), ensure_ascii=False)
-    path.write_text(
-        f"---\nname: {name}\nversion: 1.0.0\ndescription: {description}\nwhen_to_use: {when_to_use}\n---\n{body}",
-        encoding="utf-8",
-    )
-    for relative, expected_hash in getattr(snapshot, "resources", {}).items():
-        source = snapshot.path.parent / relative
-        if (
-            source.is_symlink()
-            or any(parent.is_symlink() for parent in source.parents)
-            or not source.resolve().is_relative_to(snapshot.path.parent.resolve())
-        ):
-            raise ValueError("Unsafe skill resource path")
-        raw = source.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != expected_hash:
-            raise ValueError("Skill resource drift")
+    if hashlib.sha256(snapshot.raw).hexdigest() != snapshot.content_hash:
+        raise ValueError("Skill snapshot bytes do not match its digest")
+    path.write_bytes(snapshot.raw)
+    for relative in snapshot.resources:
+        raw = read_skill_resource(snapshot, relative)
         target = _safe_path(path.parent, relative)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
