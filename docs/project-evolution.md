@@ -1,6 +1,6 @@
 # Weyra 项目演进与更新报告
 
-**维护基线**：`0.1.4` · **最新更新**：2026-12-02 · **定位**：面向持续演进的公开里程碑与架构变更记录
+**维护基线**：`0.1.4` · **最新更新**：2026-12-03 · **定位**：面向持续演进的公开里程碑与架构变更记录
 
 > 本文档按时间线汇总 Weyra 自立项以来的核心架构演进、关键修复与验证口径，供后续版本更新持续追加。技能演进机制与 Aider Polyglot 逐语言评测细则见专篇 [技能演进技术报告与评测](skill-evolution.md)。
 
@@ -14,7 +14,7 @@
 | **Phase 2 · 执行边界与应用发布** | 2026-11-03 ~ 11-16 | `3161933` → `f649c8b` | 收敛 `PreparedStep` 与不可变工具快照、六个独立领域投影与 SQLite v2、`GoalRef` CAS、多文件 Patch 与 Textual TUI 发布 |
 | **Phase 3 · 五语言编码评测冻结** | 2026-11-21 ~ 11-25 | PR `#1`–`#5` (`fe4e586` · `ed136fa` · `2d28829`) | 冻结 Aider Polyglot 五语言 168 有效配对评测（72.62% vs 65.48%，修复率 60.98% vs 50.41%，Token −13.66%）与离线复算脚本 |
 | **Phase 4 · 技能演进重构与只读审计** | 2026-11-26 ~ 11-29 | `d5f5c86` → `6cada82` → `139621c` | 引入固定版本 SkillOpt / SkillDiff 移植模块，收敛自研技能核心（−30.0%），落地 `**[FOCUS]**` 护栏、`/<skill-name>` 显式调用、验证错误隔离与 SQLite 只读轨迹审计 |
-| **Phase 5 · 分支摘要与记忆系统修复** | 2026-12-02 | `3a85c5b`（合并至 `main`） | 新增 `/branch` 离开路径摘要与恢复卡片；系统性修复 `MemoryStore`、上下文投影过滤、安全筛查、证据溯源、后台异步复盘与跨进程文件锁 |
+| **Phase 5 · 分支摘要与记忆系统修复** | 2026-12-02 ~ 12-03 | `3a85c5b` · `d83755b` | 新增 `/branch` 离开路径摘要与恢复卡片，改进记忆召回、证据溯源、后台复盘与并发写入，并补齐终端取消和旧版读取兼容 |
 
 ---
 
@@ -43,34 +43,34 @@
 - **关键提交 / PR**：PR `#1` (`a1f9ea0`)、PR `#2` (`298e870`)、PR `#3` (`c5e3eb1`)、PR `#4` (`fe4e586`)、PR `#5` (`ed136fa`)、`2d28829`
 - **核心进展**：
   - 修复并收紧评测判题、超时计分、公开测试诊断保留及基线复用指纹校验；在 `9db39ab` 撤回早期不稳定榜单后，于 `ed136fa` 冻结并公开五语言（Python / Go / Rust / C++ / Java）Aider Polyglot 配对评测。
-  - 在 GLM-5.3-Flash、最多两次提交、无网络 Docker 判题协议下，168 组最终有效配对上 Weyra 两轮通过 **122/168（72.62%）vs 基线 110/168（65.48%）**（相对提升 +10.91%，净胜 +12 题）；首轮失败自修复率 **60.98% vs 50.41%**（相对提升 +20.95%）；实际 Token 消耗降低 **13.66%**。
+  - 冻结的 `309acfb` 运行时使用 GLM-5.3-Flash、最多两次提交及无网络 Docker 判题。168 组最终有效配对上，Weyra 通过 **122/168（72.62%）**，基线通过 **110/168（65.48%）**，净胜 12 题，配对检验 `p = 0.119`。首轮失败后的修复率分别为 **75/123（60.98%）** 和 **61/121（50.41%）**。最终有效配对的实际 Token 用量低 **13.66%**，计量口径见技能演进报告。
   - 公开冻结协议 [`benchmarks/polyglot/protocol.json`](../benchmarks/polyglot/protocol.json)、提示策略 [`benchmarks/polyglot/policy.py`](../benchmarks/polyglot/policy.py)、逐题判定 [`benchmarks/polyglot/results.csv`](../benchmarks/polyglot/results.csv) 与离线复算脚本 [`benchmarks/polyglot/report.py`](../benchmarks/polyglot/report.py)。
 
 ### Phase 4 · SkillOpt / SkillDiff 演进重构与只读审计（2026-11-26 ~ 11-29）
 
 - **关键提交**：`d5f5c86`、`6cada82`、`50f11f0`、`93da012`、`139621c`
 - **核心进展**：
-  - 引入固定版本开源移植实现 [`weyra/skillopt_vendor/`](../weyra/skillopt_vendor)（Microsoft SkillOpt）与 [`weyra/skilldiff_vendor/`](../weyra/skilldiff_vendor)（SkillDiff），将自研技能核心从 3,386 行收敛至 2,369 行（−30.0%）。
+  - 引入固定版本的 Microsoft SkillOpt 和 SkillDiff 移植实现。按 `2d28829`、`50f11f0` 两个历史快照的同一统计口径，自研技能核心从 3,386 行收敛至 2,369 行（−30.0%）。 [SkillOpt 移植模块](../weyra/skillopt_vendor) · [SkillDiff 移植模块](../weyra/skilldiff_vendor)
   - 统一标准技能目录发现优先级、`<available_skills>` 摘要披露、`skill` 工具按需加载与任务正文/行首 `/<skill-name>` 显式调用（`139621c` 补齐行首显式调用路由与单用例验证异常隔离，防止部分失败中断其余缓存复用）。
   - 新增零 API 可靠性基准 [`benchmarks/reliability/run_suite.py`](../benchmarks/reliability/run_suite.py)（6/6 故障注入、30 轮连续演进保留 4/4 `**[FOCUS]**` 专家条款、0 次裁判调用、46/96 缓存命中）与 SQLite `?mode=ro` 只读轨迹审计 [`weyra/trace_audit.py`](../weyra/trace_audit.py)。
   - 详见专篇 [技能演进技术报告与评测](skill-evolution.md)。
 
 ---
 
-### Phase 5 · 分支摘要与记忆系统修复（2026-12-02）
+### Phase 5 · 分支摘要与记忆系统修复（2026-12-02 ~ 12-03）
 
-- **关键提交**：`3a85c5b`（合并至 `main`）
+- **关键提交** `3a85c5b`（功能与回归）及 `d83755b`（项目演进报告）
 
-本阶段围绕长会话分支探索与项目级记忆的正确性、安全边界与并发一致性完成了两项核心升级，并合并至 `main`。
+长会话能把离开路径上的探索结论带到目标分支。项目记忆在写入时记录原文来源，在召回时重查条目版本，并通过文件锁协调并发写入。
 
 #### 5.1 `/branch` 离开路径摘要
 
 - **改进原因**：此前 `SessionStore.branch()` 仅切换活动叶节点并记录 `branch` 审计事件；在分支 A 查明的失败原因与约束回到较早分支 B 后，模型沿 B 父链恢复上下文时会丢失 A 上的探索结论。
 - **实现机制**：
   1. **共同祖先裁剪取材**：`/branch [record]` 校验目标记录存在且不处于未闭合工具批次，沿当前叶节点回溯至与目标分支的最近共同祖先或 `/clear` 边界，仅抽取用户指令与助手正文，同时过滤记忆负载。 [`weyra/session.py`](../weyra/session.py) · [`weyra/session_commands.py`](../weyra/session_commands.py)
-  2. **预算受控的压缩路由摘要**：[`weyra/core/branch_summary.py`](../weyra/core/branch_summary.py) 通过 `compression` 路由生成最多 4 条要点摘要（输入上限 4,096 Token、输出上限 384 Token、不声明工具），计入会话调用与 Token 预算。
-  3. **事务落盘与双视图恢复**：同一 SQLite 事务写入 `branch` 与 `branch_summary` 事件（`ignorable=True`）；`messages` 投影单元版本升至 `state_version=2`，将摘要作为 `source="branch_summary"` 事实消息注入后续主模型上下文，展示层恢复为「分支摘要」卡片。 [`weyra/event_schema.py`](../weyra/event_schema.py) · [`weyra/projections.py`](../weyra/projections.py) · [`weyra/presentation.py`](../weyra/presentation.py) · [`weyra/tui/app.py`](../weyra/tui/app.py)
-  4. **跳过、降级与取消**：`/branch <record> --no-summary` 或无新增正文时跳过模型调用；模型失败、预算不足或输出无效时提示摘要不可用并继续切换；用户取消时保留原活动分支且不写入事件；切换期间通过 `_branching` 阻止并发输入和队列写入。 [`weyra/coding/agent.py`](../weyra/coding/agent.py) · [`weyra/service.py`](../weyra/service.py)
+  2. **预算受控的压缩路由摘要**。经筛查的正文摘录交给 `compression` 路由，提示模型最多写 4 条要点。输入估算上限为 4,096 Token，输出上限为 384 Token，会按路由容量继续收紧。请求不声明工具，输入和生成结果均筛查可识别的凭据与指令覆盖文本。 [摘要请求](../weyra/core/branch_summary.py) · [分支调度](../weyra/coding/agent.py)
+  3. **事务落盘与双视图恢复**。同一 SQLite 事务写入 `branch` 与 `branch_summary`，其中摘要事件允许旧版读取器跳过。`messages` 投影单元升到版本 2，后续模型接收带来源标识的参考消息，TUI 恢复「分支摘要」卡片。 [事件定义](../weyra/event_schema.py) · [消息投影](../weyra/projections.py) · [历史卡片](../weyra/presentation.py)
+  4. **跳过、降级与取消**。`--no-summary` 或没有合适的正文时直接切换。模型失败、预算不足或输出无效时，命令提示摘要不可用并继续切换。生成期间可通过 `/cancel` 或 TUI 的 `Ctrl+C` 取消，原分支保持活动且无新增分支记录，已发起的模型调用仍会按运行时规则结算。 [CLI](../weyra/main.py) · [TUI](../weyra/tui/app.py) · [应用服务](../weyra/service.py)
 
 #### 5.2 记忆系统修复与证据溯源闭环
 
@@ -80,11 +80,11 @@
 | 维度 | 实现要点 | 对应源码 |
 | --- | --- | --- |
 | **增量 BM25 候选与安全降级** | 单次目录快照按文件状态增量读取、按内容哈希复用分词，取 BM25 正分前 200 条交辅助模型（5 条上限、8 秒超时）；无正分跳过模型，超时/错误/预算不足降级回本地排名，合法 `[]` 放弃注入，结束后重验版本与哈希，召回原因写入 `memory_recall`。 | [`weyra/memory.py`](../weyra/memory.py) · [`weyra/frontmatter.py`](../weyra/frontmatter.py) · [`weyra/coding/lifecycle.py`](../weyra/coding/lifecycle.py) |
-| **模型视图实时过滤** | 会话桥接层按项目路径、名称、版本和哈希重查可见性：失效自动注入从模型视图移除，失效 `memory_search` 保留工具配对并提示重搜，历史 `memory_save` / `memory_delete` 仅保留脱敏回执或状态并省略历史调用参数；压缩、分支摘要与容量测算共用过滤视图，且保留已修剪结果。 | [`weyra/coding/session_bridge.py`](../weyra/coding/session_bridge.py) · [`weyra/core/context.py`](../weyra/core/context.py) |
-| **全局开关与按需加载** | 新增 `--no-memory` 与 `--memory-nudge-interval`；关闭后不创建记忆目录、不暴露记忆工具、禁用 `/memory save` 并过滤历史会话记忆；资源刷新不再拼接记忆清单。 | [`weyra/main.py`](../weyra/main.py) · [`weyra/service.py`](../weyra/service.py) · [`weyra/coding/resources.py`](../weyra/coding/resources.py) |
+| **模型视图实时过滤** | 会话桥接层按项目路径、名称、版本和哈希重查可见性。有效的 `memory_search` 沿用已脱敏或修剪的工具结果。失效的结果提示重搜并保留工具配对，失效的自动注入从模型视图移除。历史 `memory_save` / `memory_delete` 仅保留脱敏回执或状态，省略调用参数。压缩和分支摘要过滤直接记忆负载。 | [`weyra/coding/session_bridge.py`](../weyra/coding/session_bridge.py) · [`weyra/core/context.py`](../weyra/core/context.py) |
+| **全局开关与按需加载** | `--no-memory` 关闭记忆目录初始化、记忆工具、`/memory` 命令和历史记忆上下文。`--memory-nudge-interval` 单独控制后台复盘。项目资源刷新只加载项目规则与技能摘要。 | [`weyra/main.py`](../weyra/main.py) · [`weyra/service.py`](../weyra/service.py) · [`weyra/coding/resources.py`](../weyra/coding/resources.py) |
 | **内容边界与 XML 转义** | 读写两侧执行凭据、持久提示注入及非法 XML 字符筛查；XML 属性与正文分别转义并在序列化后计入条目（4,096 B）与总回忆（60 KiB）字节上限。 | [`weyra/memory.py`](../weyra/memory.py) |
 | **显式保存与证据溯源** | `/memory save <name> "<content>"` 写入用户来源并记录摘要审计事件 `memory_write`；模型工具 `memory_save` 新增必填 `evidence`，要求正文为本轮直接用户输入或已送入主模型的成功 `read_file` 原文摘录，拒绝子代理委托文本冒充用户原话；手工改写 Markdown 后旧来源失效。 | [`weyra/coding/memory_capture.py`](../weyra/coding/memory_capture.py) · [`weyra/coding/agent.py`](../weyra/coding/agent.py) · [`weyra/session_commands.py`](../weyra/session_commands.py) |
-| **后台周期复盘** | 根 Agent 在免交互写模式（`acceptEdits` / `bypassPermissions`）下每满 10 个已完成用户轮次（可配置，0 关闭）异步复盘，仅新增带原文证据且不与既有名称/正文/删除墓碑冲突的候选，审计写入 `memory_capture`；分支切换、清空、取消、关闭时失效未提交任务，单次 CLI 在输出回答后等待到期复盘。 | [`weyra/coding/memory_capture.py`](../weyra/coding/memory_capture.py) · [`weyra/main.py`](../weyra/main.py) |
+| **后台周期复盘** | 根 Agent 在 `acceptEdits` / `bypassPermissions` 下默认每 10 个已完成用户轮次异步复盘，使用 `memory` 路由。间隔可配置，`0` 关闭。候选必须有原文证据，名称与现存条目或墓碑冲突、或正文与现存条目重复时跳过。分支切换、清空、取消和关闭会使未提交任务失效。单次 CLI 在输出回答后等待已到期的复盘。`memory_capture` 与 `memory_write` 是旧版读取器可以跳过的审计事件。 | [`weyra/coding/memory_capture.py`](../weyra/coding/memory_capture.py) · [`weyra/main.py`](../weyra/main.py) |
 | **跨进程文件锁与崩溃恢复** | 记忆目录共用 `.memory.lock`（POSIX `flock` / Windows `msvcrt.locking`）保护存在性检查、原子替换/删除与 `manifest.json` 刷新；清单保留删除墓碑版本号；写前登记 `pending` 来源并在重启对账时以实际落盘 Markdown 哈希决定是否生效。 | [`weyra/memory.py`](../weyra/memory.py) |
 
 - **当前已知边界**：
@@ -96,12 +96,12 @@
 
 ## 当前基线验收汇总
 
-当前公开回归套件覆盖 **7 个零 API 测试文件、58 项用例**：
+当前公开回归套件包含 **7 个离线测试文件、63 项用例**。TUI 回归需要安装 `[tui]`。
 
-- 分支摘要回归（4 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
+- 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
-- 记忆上下文投影、开关与压缩兼容回归（10 项）：[`tests/test_memory_context.py`](../tests/test_memory_context.py)
-- 记忆证据溯源与后台周期复盘回归（7 项）：[`tests/test_memory_capture.py`](../tests/test_memory_capture.py)
+- 记忆上下文投影、脱敏、开关与压缩兼容回归（11 项）：[`tests/test_memory_context.py`](../tests/test_memory_context.py)
+- 记忆证据溯源、后台周期复盘与旧版读取回归（8 项）：[`tests/test_memory_capture.py`](../tests/test_memory_capture.py)
 - 技能发现、演进护栏与验证缓存回归（9 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)

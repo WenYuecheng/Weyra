@@ -1,6 +1,8 @@
 # Weyra 技能演进技术报告与评测
 
-**审阅日期** 2026-11-29　**实现快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a)（后续项目级演进及分支摘要、记忆系统修复见[项目演进与更新报告](project-evolution.md)）
+**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **技能运行机制** 含 2026-11-29 的调用与验证修正 [`139621c`](https://github.com/WenYuecheng/Weyra/commit/139621c33b2de63f3776c60481fbf75283c21b84)
+
+分支摘要、项目记忆与当前工程回归见[项目演进与更新报告](project-evolution.md)。
 
 ## 摘要
 
@@ -15,6 +17,7 @@
 | 11 月 24–25 日 · 冻结编码评测 | 公开五语言逐题判定、固定协议和离线复算，建立任务级对照与失败后修复的评估口径。 | [PR #5](https://github.com/WenYuecheng/Weyra/pull/5) · [重构前快照 `2d28829`](https://github.com/WenYuecheng/Weyra/commit/2d288297381cdf3e7330651e79e26020799a37fc) |
 | 11 月 26 日 · 增加演进护栏 | 在原有重放之上引入专家锚点、被拒编辑记录、无技能创建对照和 SQLite 只读轨迹审计，加入故障注入与 30 轮离线测试。 | [过渡版 `d5f5c86`](https://github.com/WenYuecheng/Weyra/commit/d5f5c865334ef99b4040476a142d62fa4cdd5847) |
 | 11 月 27 日 · 统一调用与演进实现 | 引入 SkillOpt 和 SkillDiff 的固定版本实现，统一模型加载、用户显式调用、结构化编辑、验证评分与发布记录。 | [重构 `6cada82`](https://github.com/WenYuecheng/Weyra/commit/6cada822fb48d6c1e1fd0f93266c7f77ba087019) · [配置同步 `50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) |
+| 11 月 29 日 · 修正交互调用与验证缓存 | CLI 与 TUI 将行首技能调用提交为用户任务。单用例执行异常会暂停晋升，后续验证仍可复用其他已完成用例的结果。 | [修正 `139621c`](https://github.com/WenYuecheng/Weyra/commit/139621c33b2de63f3776c60481fbf75283c21b84) |
 
 ### 新旧机制对照
 

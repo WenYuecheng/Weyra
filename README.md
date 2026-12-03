@@ -17,18 +17,21 @@ Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和�
 | **技能演进护栏** | 离线 30 轮脚本压测保留 **4/4 条专家条款**，拦截 **6 次**条款删除与 **23 次**退化或无增益提议，晋升 **1 次**有效补丁。确定性门禁产生 **0 次裁判请求**，复用 **46 条**验证结果。 |
 | **五语言编码修复** | GLM-5.3-Flash、最多两次提交，168 道最终有效配对题上 **122/168 对 110/168**，净增 **12 道**。首轮失败后的修复率为 **60.98% 对 50.41%**。 |
 | **故障恢复与治理** | **6/6 类**离线故障注入通过，覆盖技能发布中断、工具中断、并发写入、附属文件漂移、审批策略变化和重启后预算恢复。 |
+| **会话分支与项目记忆** | 离线回归覆盖分支摘要恢复与取消、记忆召回降级、原文证据校验、脱敏结果保留及并发写入。 |
 
-各项结果的版本、对照、分母、逐语言明细和复现命令汇总在[技能演进技术报告与评测](docs/skill-evolution.md)，全项目阶段变更与最新记忆/分支摘要演进见[项目演进与更新报告](docs/project-evolution.md)。
+技能演进和五语言评测的版本、对照、分母及复现命令见[技能演进技术报告与评测](docs/skill-evolution.md)。项目里程碑、分支摘要与记忆回归见[项目演进与更新报告](docs/project-evolution.md)。
 
 ## 运行架构
 
 ```mermaid
 flowchart LR
-    client["流式 CLI · Textual TUI · Python SDK"] --> service["WeyraAppService"]
+    client["Textual TUI · Python SDK"] --> service["WeyraAppService"]
     service --> agent["CodingAgent · AgentHarness"]
+    cli["流式 CLI"] --> agent
     agent --> models["模型路由<br/>请求前预留 · Usage 结算"]
     agent --> tools["工具管道<br/>参数校验 · 权限审批 · 执行"]
     agent --> state["SQLite 会话<br/>事件 · 检查点 · 领域投影"]
+    agent --> memory["项目记忆<br/>Markdown · 召回 · 证据溯源"]
     state --> evolution["后台技能维护<br/>有界补丁 · 验证 · 版本发布"]
     evolution --> skills["SKILL.md 技能库"]
     skills --> agent
@@ -36,9 +39,9 @@ flowchart LR
     classDef core fill:#0c4374,stroke:#0c4374,color:#fff
     classDef support fill:#edf3f7,stroke:#6e8298,color:#102441
     classDef skill fill:#dff3ef,stroke:#317d70,color:#103d36
-    class client,service entry
+    class client,cli,service entry
     class agent core
-    class models,tools,state support
+    class models,tools,state,memory support
     class evolution,skills skill
 ```
 
@@ -86,17 +89,19 @@ weyra "阅读项目并总结核心执行链路" --project .
 
 | 常用操作 | 入口 |
 | --- | --- |
-| 发送 / 换行 | `Enter` / `Shift+Enter` |
-| 帮助 / 会话 / 技能 / 模型 | `F1` / `F2` / `F3` / `F4`，或使用 `/help`、`/sessions`、`/skills`、`/models` |
-| 用量 / 费用 | `/usage`、`/cost` |
+| 发送 / 换行（TUI） | `Enter` / `Shift+Enter` |
+| 帮助 / 会话 / 技能 / 模型（TUI） | `F1` / `F2` / `F3` / `F4`，或使用 `/help`、`/sessions`、`/skills`、`/models` |
+| 用量 / 费用 | `/usage`，TUI 也支持 `/cost` |
 | 计划权限 / 上下文压缩 | `/plan on`、`/plan off`、`/compact` |
 | 会话分支 / 派生 | `/tree`、`/branch [record] [--no-summary]`、`/fork` |
-| 项目记忆 | `/memory [query]`、`/memory save <name> "<content>"`，支持 `--no-memory` 与 `--memory-nudge-interval` |
+| 项目记忆 | `/memory [query]`、`/memory save <name> "<content>"` |
 | 目标恢复 / 重新开始 | `/goal resume`、`/goal restart` |
 | 技能历史 / 版本回滚 | `/skill-history <name>`、`/skill-rollback <name> <version>` |
-| 取消任务 / 清空草稿 / 退出 | `Ctrl+C`，依当前状态执行 |
+| 取消任务 / 清空草稿 / 退出 | TUI 按 `Ctrl+C`，依当前状态执行。流式 CLI 使用 `/cancel` 或 `/quit` |
 
-从 `/tree` 选取记录 ID 后，用 `/branch <record>` 切换分支。Weyra 默认通过压缩模型路由概括离开路径上的尝试、失败原因和后续方向，在目标分支保存一条可恢复的分支摘要。摘要计入模型调用用量。加上 `--no-summary` 可直接切换。
+从 `/tree` 选取记录 ID 后，用 `/branch <record>` 切换分支。离开路径有可摘要的对话正文时，Weyra 将经筛查的摘录发给 `compression` 模型路由，并把生成的摘要保存在目标分支。模型调用计入会话用量。加上 `--no-summary` 可直接切换。摘要生成期间可用 `/cancel` 或在 TUI 按 `Ctrl+C`，继续留在原分支。
+
+项目记忆存放在 `.weyra/memory/`。`--no-memory` 关闭召回、记忆工具和 `/memory`。在 `acceptEdits` 或 `bypassPermissions` 模式下，根 Agent 默认每 10 个已完成用户轮次发起一次后台复盘。使用 `--memory-nudge-interval 0` 可单独关闭复盘。
 
 ## 实际运行截图
 

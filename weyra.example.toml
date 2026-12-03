@@ -25,6 +25,9 @@ summary_mode = "dsh_checkpoint"
 
 # compression/memory/evolution 未配置时继承 main。
 # 可为每个用途指定 provider/model/context_window/max_output_tokens。
+# compression 路由用于上下文压缩及 `/branch` 摘要。
+# memory 路由用于自动召回精选及后台复盘。用 `--no-memory` 关闭记忆，
+# 或用 `--memory-nudge-interval 0` 只关闭后台复盘。
 # 真实调用前，按已核实控制台计价组和汇率填入人民币每百万 token 单价。
 # [pricing."deepseek/deepseek-chat"]
 # currency = "CNY"
