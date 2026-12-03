@@ -159,7 +159,8 @@ class CodingLifecycle:
                         "user",
                         rendered,
                         source="skill_invocation",
-                        provider_data={"skill_name": skill.name, "skill_version": skill.version},
+                        provider_data={"skill_name": skill.name, "skill_version": skill.version,
+                                       "content_hash": skill.content_hash, "skill_identity": skill.identity()},
                     )
                 )
             ctx.services.setdefault("loaded_skills", {})[skill.name] = skill
@@ -439,7 +440,10 @@ class CodingLifecycle:
             state = "failed"
             raise
         finally:
-            self.session.append("turn_end", {"turn_id": ctx.id, "state": state}, checkpoint=True)
+            self.session.append("turn_end", {
+                "turn_id": ctx.id, "state": state,
+                "used_skills": [skill.identity() for skill in ctx.services.get("loaded_skills", {}).values()],
+            }, checkpoint=True)
             self._repair_tool_messages()
             await ctx.close()
             self.context = None
@@ -514,9 +518,12 @@ class CodingLifecycle:
                 Returns:
                     tuple[str, dict]: 最终回答与捕获的交互视窗字典。
                 """
+                from weyra.skills import extract_user_invoked_skills
+
                 prior = {record["id"] for record in self.session.chain()}
                 result = await self._run_turn(text, queued_input=queued)
                 used = []
+                used_snapshots = []
                 tool_calls = []
                 error_tools = []
                 retry_count = 0
@@ -529,6 +536,10 @@ class CodingLifecycle:
                     data = record["data"]
                     if kind == "turn_end" and isinstance(data.get("state"), str):
                         turn_state = data["state"]
+                        used_snapshots = data.get("used_skills", [])
+                        explicit = set(extract_user_invoked_skills(text))
+                        used.extend(item["name"] for item in used_snapshots
+                                    if item["name"] in explicit and item["name"] not in used)
                         continue
                     if kind == "message" and data.get("source") == "skill_invocation":
                         sname = (data.get("provider_data") or {}).get("skill_name")
@@ -572,6 +583,9 @@ class CodingLifecycle:
                     }
                 if used:
                     window["used_skill_ids"] = used
+                    window["used_skill_snapshots"] = [
+                        entry for entry in used_snapshots if entry["name"] in used
+                    ]
                 return result, window
 
             from weyra.core.loop import run_follow_up_loop

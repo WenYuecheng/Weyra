@@ -31,9 +31,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
-from .frontmatter import parse_markdown, rank, reject_symlinks, sha
+from .frontmatter import parse_markdown, rank, reject_symlinks
 from .skilldiff_vendor.items import split_items
-from .skilldiff_vendor.skilldiff import BODY_TYPES, MARK
+from .skilldiff_vendor.skilldiff import marked_items
 
 # DeepSeek Harness (`packages/skill/skill/src/index.ts`) 标准命名与手势正则
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -62,7 +62,7 @@ EXCLUDED_SKILL_DIRS = frozenset(
 
 def is_skill_name(name: str) -> bool:
     """校验技能标识是否符合 DeepSeek Harness / Agent Skills 标准 kebab-case 命名。"""
-    return bool(isinstance(name, str) and SKILL_NAME_RE.match(name))
+    return bool(isinstance(name, str) and SKILL_NAME_RE.fullmatch(name))
 
 
 def _parse_bool_flag(value: object, default: bool = False) -> bool:
@@ -96,18 +96,7 @@ def _parse_list_field(value: object) -> tuple[str, ...]:
 
 def extract_focus_items(raw_markdown: str) -> tuple[str, ...]:
     """利用 SkillDiff (`arXiv:2611.25534`) 原子条目拆分器提取正文中标注 `**[FOCUS]**` 的专家条款。"""
-    items = []
-    for item in split_items(raw_markdown):
-        if item["type"] not in BODY_TYPES:
-            continue
-        text = item["text"]
-        if MARK not in text:
-            continue
-        cleaned = text.replace(MARK, "").strip()
-        cleaned = re.sub(r"\s+", " ", cleaned)
-        if cleaned:
-            items.append(cleaned)
-    return tuple(dict.fromkeys(items))
+    return tuple(marked_items(split_items(raw_markdown)).values())
 
 
 def escape_xml_text(value: str) -> str:
@@ -225,6 +214,22 @@ class SkillSnapshot:
     model_invocable: bool = True
     user_invocable: bool = True
     focus_items: tuple[str, ...] = ()
+    raw: bytes = b""
+
+    def identity(self) -> dict:
+        """Return the immutable identity used in validation and provenance."""
+        return {"name": self.name, "path": str(self.path), "version": self.version,
+                "content_hash": self.content_hash, "resources": dict(self.resources)}
+
+
+@dataclass(frozen=True)
+class SkillResolution:
+    """A unique target or the candidates explaining why maintenance abstained."""
+
+    target: SkillSnapshot | None
+    candidates: tuple[SkillSnapshot, ...]
+    reason: str
+    source: str
 
 
 class SkillStore:
@@ -253,8 +258,9 @@ class SkillStore:
     def _snapshot(self, p: Path) -> SkillSnapshot:
         """从指定的 `SKILL.md` 解析生成不可变技能快照对象。"""
         reject_symlinks(p)
-        raw = p.read_text(encoding="utf-8")
-        m, body = parse_markdown(raw)
+        raw = p.read_bytes()
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        m, body = parse_markdown(text)
         resources = {
             f.relative_to(p.parent).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
             for f in sorted(p.parent.rglob("*"))
@@ -269,13 +275,14 @@ class SkillStore:
             str(m.get("description", "")),
             str(m.get("when_to_use", m.get("when-to-use", ""))),
             body,
-            sha(raw),
+            hashlib.sha256(raw).hexdigest(),
             MappingProxyType(resources),
             str(m.get("context", "")),
             MappingProxyType(m),
             model_invocable=not disable_model,
             user_invocable=user_invocable,
-            focus_items=extract_focus_items(raw),
+            focus_items=extract_focus_items(text),
+            raw=raw,
         )
 
     def capture_catalog(self):
@@ -339,13 +346,54 @@ class SkillStore:
             selected.extend(fallback)
         return [pool[k] for k in selected]
 
+    def resolve_target(self, query: str, explicit_id=None, used_ids=(), catalog=None) -> SkillResolution:
+        """Restore Weyra's four-level resolver, stopping on stale strong evidence."""
+        catalog = self.capture_catalog() if catalog is None else catalog
+
+        def result(items, source, *, missing=False):
+            candidates = tuple(items)
+            if missing:
+                return SkillResolution(None, candidates, "stale_target", source)
+            if len(candidates) == 1:
+                return SkillResolution(candidates[0], candidates, "resolved", source)
+            return SkillResolution(None, candidates, "ambiguous" if candidates else "not_found", source)
+
+        if explicit_id is not None:
+            target = catalog.get(explicit_id) if isinstance(explicit_id, str) else None
+            return result((target,) if target else (), "explicit_id", missing=target is None)
+        used = tuple(dict.fromkeys(used_ids))
+        if used:
+            return result((catalog[name] for name in used if name in catalog), "used_ids",
+                          missing=any(name not in catalog for name in used))
+
+        text = query.casefold().strip()
+        exact = []
+        for skill in catalog.values():
+            if not skill.model_invocable:
+                continue
+            names = (skill.name, *_parse_list_field(skill.metadata.get("aliases", ())))
+            for name in names:
+                name = name.casefold().strip()
+                if (text == name or (re.search(r"[\u3400-\u9fff]", name) and name in text)
+                        or re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text)):
+                    exact.append(skill)
+                    break
+        if exact:
+            return result(exact, "exact_alias")
+        return result(self.search(query, limit=len(catalog), catalog=catalog), "lexical")
+
     def read_resource(self, snapshot: SkillSnapshot, relative_path: str) -> str:
-        """安全读取并校验技能快照绑定的附属静态资源（符号链接防御 + 沙箱边界 + SHA-256 防漂移）。"""
-        reject_symlinks(snapshot.path.parent / relative_path)
-        p = (snapshot.path.parent / relative_path).resolve()
-        if not p.is_relative_to(snapshot.path.parent.resolve()) or relative_path not in snapshot.resources:
-            raise ValueError("Resource outside snapshot")
-        raw = p.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != snapshot.resources[relative_path]:
-            raise ValueError("Resource drift detected")
-        return raw.decode("utf-8")
+        """Load a verified UTF-8 resource for the skill tool."""
+        return read_skill_resource(snapshot, relative_path).decode("utf-8")
+
+
+def read_skill_resource(snapshot: SkillSnapshot, relative_path: str) -> bytes:
+    """Load a resource by its immutable path and digest."""
+    path = snapshot.path.parent / relative_path
+    reject_symlinks(path)
+    if not path.resolve().is_relative_to(snapshot.path.parent.resolve()) or relative_path not in snapshot.resources:
+        raise ValueError("Resource outside snapshot")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != snapshot.resources[relative_path]:
+        raise ValueError("Resource drift detected")
+    return raw

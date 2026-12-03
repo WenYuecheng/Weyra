@@ -392,6 +392,17 @@ class OpenAIProvider:
         """
         client = self._client()
         endpoint = getattr(client, "base_url", None) or self.base_url
+        return self._identity_for_endpoint(model, endpoint)
+
+    def endpoint_identity(self, model: ModelInfo) -> dict[str, str]:
+        """Identify the configured route without initializing a client or accessing credentials."""
+        endpoint = getattr(self.client, "base_url", None) or self.base_url
+        if not endpoint and self.client is None:
+            name = "ANTHROPIC_BASE_URL" if self.protocol == "anthropic" else "OPENAI_BASE_URL"
+            endpoint = os.environ.get(name)
+        return self._identity_for_endpoint(model, endpoint)
+
+    def _identity_for_endpoint(self, model: ModelInfo, endpoint: Any) -> dict[str, str]:
         if not endpoint:
             endpoint = (
                 "https://api.anthropic.com" if self.protocol == "anthropic"
@@ -858,12 +869,13 @@ def _validate_parameters(request: PreparedRequest, provider: Provider) -> None:
     reasoning_format = _reasoning_format(request, provider)
     if (protocol == "anthropic") != (reasoning_format == "anthropic"):
         raise ModelError("invalid", "Reasoning format does not match the provider protocol")
+    thinking_disabled = reasoning_format == "thinking" and parameters.get("thinking") == {"type": "disabled"}
     allowed = {"estimated_input_tokens", "max_output_tokens", "temperature", "top_p"}
     if protocol == "anthropic":
         allowed |= {"thinking", "cache_ttl", "cache_system_prefix"}
     else:
         allowed |= {"seed", "stop"}
-        if request.model.supports_reasoning:
+        if request.model.supports_reasoning or thinking_disabled:
             allowed.add("thinking" if reasoning_format == "thinking" else "reasoning_effort")
     if set(parameters) - allowed:
         raise ModelError("invalid", "Unsupported model request parameter")
@@ -892,7 +904,7 @@ def _validate_parameters(request: PreparedRequest, provider: Provider) -> None:
         raise ModelError("invalid", "Invalid reasoning effort")
     if "thinking" in parameters:
         thinking = parameters["thinking"]
-        if not request.model.supports_reasoning or not isinstance(thinking, dict):
+        if not (request.model.supports_reasoning or thinking_disabled) or not isinstance(thinking, dict):
             raise ModelError("invalid", "Thinking is unsupported")
         mode = thinking.get("type")
         allowed_thinking = {"type", "budget_tokens"} if protocol == "anthropic" else {"type"}

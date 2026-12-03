@@ -353,6 +353,7 @@ def load_config(project, overrides=None):
         "lr_scheduler",
         "max_lr",
         "min_lr",
+        "max_edit_bytes",
         "gate_metric",
     }:
         raise ValueError("Unknown skill_evolution field")
@@ -361,6 +362,7 @@ def load_config(project, overrides=None):
     evolution.setdefault("lr_scheduler", "constant")
     evolution.setdefault("max_lr", 4)
     evolution.setdefault("min_lr", 2)
+    evolution.setdefault("max_edit_bytes", 4096)
     evolution.setdefault("gate_metric", "hard")
     if type(evolution["enabled"]) is not bool:
         raise ValueError("skill_evolution.enabled must be a boolean")
@@ -372,6 +374,8 @@ def load_config(project, overrides=None):
         raise ValueError("skill_evolution.max_lr must be a positive integer")
     if type(evolution["min_lr"]) is not int or not 1 <= evolution["min_lr"] <= evolution["max_lr"]:
         raise ValueError("skill_evolution.min_lr must be between 1 and max_lr")
+    if type(evolution["max_edit_bytes"]) is not int or evolution["max_edit_bytes"] < 1:
+        raise ValueError("skill_evolution.max_edit_bytes must be a positive integer")
     if evolution["gate_metric"] not in {"hard", "soft", "mixed"}:
         raise ValueError("skill_evolution.gate_metric must be hard, soft, or mixed")
     if fallbacks.get("skill_judge"):

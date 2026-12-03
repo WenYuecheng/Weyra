@@ -27,8 +27,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,17 +40,28 @@ from types import MappingProxyType
 from typing import Sequence
 import uuid
 
-from .frontmatter import atomic, parse_markdown, reject_symlinks, sha, tokens
+from .frontmatter import atomic, file_lock, parse_markdown, rank, reject_symlinks, sha, tokens
+from .memory import memory_content_allowed
 from .runtime_state import BudgetExceeded
-from .skilldiff_vendor.items import split_items
-from .skilldiff_vendor.skilldiff import BODY_TYPES, MARK, mark
+from .skill_judge import has_hard_regression
+from .skilldiff_vendor.items import split_document, split_items
+from .skilldiff_vendor.skilldiff import BODY_TYPES, mark_new_items
 from .skillopt_vendor.memory import apply_edits_detailed
 from .skillopt_vendor.scheduler import build_scheduler
 from .skillopt_vendor.skill import apply_patch_with_report
 from .skillopt_vendor.types import Edit, EditRecord, Patch
+from .skills import SkillResolution, SkillSnapshot, extract_focus_items, is_skill_name, read_skill_resource
 
 MAX_REJECTED_EDITS = 20
 _VALID_OPS = frozenset({"append", "insert_after", "replace", "delete"})
+
+
+def _snapshot_text(raw: bytes) -> str:
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _snapshot_digest(raw: bytes, byte_hash: bool) -> str:
+    return hashlib.sha256(raw).hexdigest() if byte_hash else sha(_snapshot_text(raw))
 
 
 def compute_lexical_prior_coverage(
@@ -120,6 +133,7 @@ class EvolutionStore:
         min_lr: int = 2,
         total_steps: int = 10,
         gate_metric: str = "hard",
+        max_edit_bytes: int = 4096,
     ):
         self.skills = skills
         self.root = Path(state_dir) if state_dir else skills.root / ".weyra" / "skill-evolution"
@@ -141,6 +155,9 @@ class EvolutionStore:
             lr_scheduler, max_lr=max_lr, min_lr=min_lr, total_steps=total_steps
         )
         self.gate_metric = gate_metric
+        if type(max_edit_bytes) is not int or max_edit_bytes < 1:
+            raise ValueError("max_edit_bytes must be a positive integer")
+        self.max_edit_bytes = max_edit_bytes
         self._step_counts: dict[str, int] = {}
         self.recover()
 
@@ -151,11 +168,12 @@ class EvolutionStore:
             path = self.skills.root / ".weyra" / "skills" / name / "SKILL.md"
         return sha(str(path.resolve()) + "\0" + name)
 
-    def _dir(self, name: str) -> Path:
-        p = self.root / self._key(name)
-        reject_symlinks(p)
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+    def _dir(self, name: str, skill_path: str | None = None) -> Path:
+        key = sha(skill_path + "\0" + name) if skill_path else self._key(name)
+        folder = self.root / key
+        reject_symlinks(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
 
     @staticmethod
     def _event_key(event: dict) -> tuple:
@@ -164,6 +182,7 @@ class EvolutionStore:
             event.get("status"),
             event.get("skill_path"),
             event.get("recovered", False),
+            event.get("attempt_id"),
         )
 
     def _mirror_event(self, event: dict) -> None:
@@ -173,50 +192,58 @@ class EvolutionStore:
             self._session_events.add(key)
 
     def _record_in(self, folder: Path, event: dict) -> None:
-        path = folder / "provenance.jsonl"
-        reject_symlinks(path)
-        separator = ""
-        if path.exists() and path.stat().st_size:
-            with path.open("rb") as previous:
-                previous.seek(-1, os.SEEK_END)
-                if previous.read(1) != b"\n":
-                    separator = "\n"
-        with path.open("a", encoding="utf-8") as output:
-            output.write(separator + json.dumps(event, ensure_ascii=False) + "\n")
-            output.flush()
-            os.fsync(output.fileno())
+        self._append_record(folder / "provenance.jsonl", event)
         self._mirror_event(event)
 
+    @staticmethod
+    def _append_record(path: Path, event: dict) -> None:
+        reject_symlinks(path)
+        record = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        with path.open("ab+") as output:
+            if output.seek(0, os.SEEK_END):
+                output.seek(-1, os.SEEK_END)
+                if output.read(1) != b"\n":
+                    record = b"\n" + record
+            output.write(record)
+            output.flush()
+            os.fsync(output.fileno())
+
     def _record(self, name: str, event: dict) -> None:
-        self._record_in(self._dir(name), event)
+        folder = self._dir(name, event.get("skill_path"))
+        with file_lock(folder / ".audit.lock"):
+            self._record_in(folder, event)
 
     def _read_records(self, path: Path) -> list[dict]:
         if not path.exists():
             return []
         reject_symlinks(path)
         records = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-                if isinstance(event, dict):
-                    records.append(event)
-            except ValueError:
-                self.auxiliary_errors.append(
-                    "Incomplete skill evolution audit record: " + str(path)
-                )
+        with path.open("rb") as source:
+            for line in source:
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                    if isinstance(event, dict):
+                        records.append(event)
+                except ValueError:
+                    self.auxiliary_errors.append(
+                        "Incomplete skill evolution audit record: " + str(path)
+                    )
         return records
 
     def history(self, name: str) -> list[dict]:
         """聚合查询指定技能的演化审计历史轨迹。"""
-        key = self._key(name)
+        return self._history_for(self._key(name))
+
+    def _history_for(self, key: str, *, reconcile: bool = False) -> list[dict]:
         records = []
         for root in [*self.legacy_roots, self.root]:
-            records.extend(self._read_records(root / key / "provenance.jsonl"))
+            path = root / key / "provenance.jsonl"
+            records.extend(self._reconcile_audit(path) if reconcile else self._read_records(path))
         return records
 
     def recover(self) -> list[dict]:
         """启动阶段确定性崩溃恢复：绝不隐式发布未确认落盘的 `prepared` 提议。"""
-        with self._lock:
+        with self._lock, file_lock(self.root / ".publish.lock"):
             for root in [*self.legacy_roots, self.root]:
                 if not root.exists():
                     continue
@@ -228,30 +255,39 @@ class EvolutionStore:
                     continue
                 for path in paths:
                     try:
-                        records = self._read_records(path)
-                        for event in records:
-                            try:
-                                self._mirror_event(event)
-                            except Exception as error:
-                                self.auxiliary_errors.append(str(error))
-                        terminal = {
-                            event.get("event_id")
-                            for event in records
-                            if event.get("status")
-                            in {"updated", "rejected", "discarded", "interrupted", "conflict"}
-                        }
-                        pending = {
-                            event.get("event_id"): event
-                            for event in records
-                            if event.get("status") == "prepared"
-                            and event.get("event_id") not in terminal
-                        }
-                        for event in pending.values():
-                            result = self._recover_prepared(path.parent, event)
-                            self.recovery_results.append(result)
+                        self._reconcile_audit(path, mirror=True)
                     except (OSError, ValueError, TypeError) as error:
                         self.auxiliary_errors.append(str(error))
         return list(self.recovery_results)
+
+    @staticmethod
+    def _pending_publications(records: list[dict]) -> list[dict]:
+        pending = {}
+        for event in records:
+            status = event.get("status")
+            key = (event.get("event_id"), event.get("attempt_id"))
+            if status == "prepared":
+                pending[key] = event
+            elif status in {"updated", "rejected", "discarded", "interrupted", "conflict"}:
+                pending.pop(key, None)
+        return list(pending.values())
+
+    def _reconcile_audit(self, path: Path, *, mirror: bool = False) -> list[dict]:
+        """Reconcile pending transactions while the caller holds the publication lock."""
+        if not path.exists():
+            return []
+        with file_lock(path.parent / ".audit.lock"):
+            records = self._read_records(path)
+            if mirror:
+                for event in records:
+                    try:
+                        self._mirror_event(event)
+                    except Exception as error:
+                        self.auxiliary_errors.append(str(error))
+            pending = self._pending_publications(records)
+            for event in pending:
+                self.recovery_results.append(self._recover_prepared(path.parent, event))
+            return self._read_records(path) if pending else records
 
     def _recover_prepared(self, folder: Path, event: dict) -> dict:
         result = {**event, "recovered": True, "auxiliary_errors": []}
@@ -273,8 +309,8 @@ class EvolutionStore:
                 expected_key = sha(str(skill_path.resolve()) + "\0" + event.get("name", ""))
                 if folder.name != expected_key:
                     raise ValueError("Prepared skill path does not match audit identity")
-                current = skill_path.read_text(encoding="utf-8") if skill_path.exists() else None
-                current_hash = sha(current) if current is not None else None
+                current = skill_path.read_bytes() if skill_path.exists() else None
+                current_hash = _snapshot_digest(current, bool(event.get("byte_hash"))) if current is not None else None
                 if current_hash == event.get("content_hash") and current is not None:
                     version = event.get("version", "")
                     if len(version.split(".")) != 3 or not all(
@@ -292,7 +328,7 @@ class EvolutionStore:
                     result["snapshot_path"] = str(snapshot.resolve())
                     result["status"] = "updated"
                     try:
-                        atomic(snapshot, current)
+                        self._write_archive(snapshot, current)
                     except Exception as error:
                         result["status"] = "recovery_pending"
                         result["auxiliary_errors"].append(str(error))
@@ -316,14 +352,13 @@ class EvolutionStore:
         return result
 
     def _completed(self, name: str, event_id: str) -> dict | None:
-        return next(
-            (
-                dict(event)
-                for event in reversed(self.history(name))
-                if event.get("event_id") == event_id and event.get("status") == "updated"
-            ),
-            None,
-        )
+        return self._completed_for(self._key(name), event_id)
+
+    def _completed_for(self, key: str, event_id: str) -> dict | None:
+        with self._lock, file_lock(self.root / ".publish.lock"):
+            records = self._history_for(key, reconcile=True)
+        return next((event for event in reversed(records)
+                     if event.get("event_id") == event_id and event.get("status") == "updated"), None)
 
     def _reject(self, name: str, event_id: str, reason: str, record: bool = True) -> dict:
         result = {
@@ -363,7 +398,6 @@ class EvolutionStore:
         folder = self._dir(name)
         path = folder / "rejected_edits.jsonl"
         reject_symlinks(path)
-        existing = self.rejected_edits(name, limit=MAX_REJECTED_EDITS)
         sanitized = {
             "event_id": str(entry.get("event_id", ""))[:64],
             "reason": str(entry.get("reason", ""))[:240],
@@ -375,10 +409,11 @@ class EvolutionStore:
             "skill_version": str(entry.get("skill_version", "unknown"))[:32],
             "time": datetime.now(timezone.utc).isoformat(),
         }
-        existing.append(sanitized)
-        trimmed = existing[-MAX_REJECTED_EDITS:]
-        payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in trimmed)
-        atomic(path, payload)
+        with file_lock(folder / ".rejected.lock"):
+            existing = self.rejected_edits(name, limit=MAX_REJECTED_EDITS)
+            trimmed = [*existing, sanitized][-MAX_REJECTED_EDITS:]
+            payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in trimmed)
+            atomic(path, payload)
 
     def rejected_edits_prompt(self, name: str, limit: int = 5) -> str:
         """格式化近期被拒编辑摘要，供 SkillOpt 优化器在后续迭代中避开已知失败方向。"""
@@ -397,18 +432,160 @@ class EvolutionStore:
             )
         return "\n".join(lines)
 
+    def _decision_artifact(self, event, field, directory):
+        reference = event.get(field)
+        if not isinstance(reference, str):
+            return {}
+        path = Path(reference)
+        if path.parent != self.root / directory or path.suffix != ".json":
+            return {}
+        try:
+            reject_symlinks(path)
+            raw = path.read_text(encoding="utf-8")
+            expected = event.get("proposal_hash" if field == "proposal_ref" else "validation_report_hash")
+            if expected is not None and sha(raw) != expected:
+                return {}
+            result = json.loads(raw)
+            if (result.get("event_id") == event["event_id"]
+                    and result.get("attempt_id") == event.get("attempt_id")):
+                return result
+        except (OSError, AttributeError, ValueError, TypeError, KeyError) as error:
+            self.auxiliary_errors.append("Unable to read decision artifact: " + type(error).__name__)
+        return {}
+
+    @staticmethod
+    def _decision_excerpt(value, limit):
+        if isinstance(value, str) and memory_content_allowed(value):
+            return " ".join(value.split())[:limit]
+        return ""
+
+    def decision_history_prompt(self, target: SkillSnapshot, evidence: dict, limit: int = 4) -> str:
+        """Project redacted SkillHone-style observations from this skill's audit history."""
+        if limit <= 0:
+            return ""
+        key = sha(str(target.path) + "\0" + target.name)
+        terminal = {"updated", "rejected", "deferred", "interrupted", "conflict", "discarded"}
+        history = self._history_for(key)
+        windows = {}
+        for row in self._read_records(self.root / "evidence.jsonl"):
+            if (row.get("target") or {}).get("path") == str(target.path):
+                windows[(row.get("event_id"), row.get("attempt_id"))] = row.get("evidence", {})
+
+        rejected = {row.get("event_id"): row for row in self._read_records(self.root / key / "rejected_edits.jsonl")}
+        rows = {}
+        seen = set()
+        for event in reversed(history):
+            event_id = event.get("event_id")
+            attempt = (event_id, event.get("attempt_id"))
+            status = event.get("status")
+            if not event_id or status not in terminal or attempt in seen:
+                continue
+            seen.add(attempt)
+            window = windows.get(attempt, {})
+            proposal_record = self._decision_artifact(event, "proposal_ref", "proposals")
+            proposal = proposal_record.get("proposal")
+            proposal = proposal if isinstance(proposal, dict) else {}
+            legacy = rejected.get(event_id, {})
+            if not window and not proposal and not legacy and status != "updated":
+                continue
+            report = self._decision_artifact(event, "validation_report_ref", "validation")
+            diagnosis = self._decision_excerpt(
+                window.get("feedback") or proposal.get("reasoning") or window.get("user") or event.get("reason"), 100,
+            )
+            trace = window.get("trace_summary", {})
+            failure_types = [
+                self._decision_excerpt(error.get("name"), 30) + "/" + self._decision_excerpt(error.get("status"), 15)
+                for error in trace.get("error_tools", ())[:5] if isinstance(error, dict)
+            ] if isinstance(trace, dict) else []
+            edits = proposal.get("edits")
+            revision = ", ".join(
+                self._decision_excerpt(edit.get("op"), 20) + " " +
+                self._decision_excerpt(edit.get("content") or edit.get("target"), 45)
+                for edit in edits[:4] if isinstance(edit, dict)
+            ) if isinstance(edits, list) else self._decision_excerpt(proposal.get("action"), 20)
+            if not revision:
+                revision = self._decision_excerpt(legacy.get("edits_summary"), 100)
+            metrics = {}
+            for arm in ("old", "candidate"):
+                scores = report.get(arm)
+                if isinstance(scores, dict):
+                    metrics[arm] = {metric: scores[metric] for metric in ("successes", "hard_failures")
+                                    if type(scores.get(metric)) is int}
+            if not metrics and legacy:
+                metrics["legacy_scores"] = {
+                    key: legacy[key] for key in ("current_score", "candidate_score")
+                    if type(legacy.get(key)) in (int, float)
+                }
+            version = self._decision_excerpt(
+                event.get("version") or (event.get("target") or {}).get("version") or legacy.get("skill_version"), 32,
+            )
+            if status == "deferred" and report.get("execution_failed"):
+                outcome_reason = "validation_execution_error"
+            elif report:
+                category = report.get("reason")
+                outcome_reason = category if category in {
+                    "approved", "no_validation_gain", "hard_failure_regression", "validation_execution_error",
+                } else "validation_result"
+            else:
+                outcome_reason = self._decision_excerpt(event.get("reason"), 100)
+            row = {"event_id": self._decision_excerpt(event_id, 80), "version": version,
+                   "diagnosis": diagnosis, "revision": revision, "evidence": metrics,
+                   "failure_types": failure_types, "outcome": status, "reason": outcome_reason}
+            rows[f"{len(rows):08d}"] = row
+        query = " ".join(str(evidence.get(field, "")) for field in ("user", "feedback"))
+        trace = evidence.get("trace_summary", {})
+        if isinstance(trace, dict):
+            query += " " + " ".join(str(item.get("name", "")) for item in trace.get("error_tools", ())
+                                    if isinstance(item, dict))
+        ranked = rank(query, [
+            (key, " ".join((row["diagnosis"], row["revision"], row["reason"], *row["failure_types"])))
+            for key, row in rows.items()
+        ], len(rows))
+        selected = ranked[:limit]
+        if limit >= 2 and selected:
+            first_status = rows[selected[0]]["outcome"]
+            opposite = "rejected" if first_status == "updated" else "updated"
+            peer = next((key for key in ranked if rows[key]["outcome"] == opposite), None)
+            if peer is not None:
+                selected = [selected[0], peer, *(key for key in selected[1:] if key != peer)][:limit]
+            if first_status not in {"updated", "rejected"}:
+                failed = next((key for key in ranked if rows[key]["outcome"] == "rejected"), None)
+                if peer and failed:
+                    selected = [peer, failed, *(key for key in selected if key not in {peer, failed})][:limit]
+        lines = []
+        remaining = 2048
+        for key in selected:
+            line = json.dumps(rows[key], ensure_ascii=False, separators=(",", ":"))
+            size = len(line.encode("utf-8")) + 1
+            if size > 1000:
+                row = {**rows[key], "diagnosis": rows[key]["diagnosis"][:60], "revision": rows[key]["revision"][:75],
+                       "failure_types": rows[key]["failure_types"][:2], "reason": rows[key]["reason"][:60]}
+                line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                size = len(line.encode("utf-8")) + 1
+            if size <= remaining:
+                lines.append(line)
+                remaining -= size
+        return "\n".join(lines)
+
     def current_edit_budget(self, name: str) -> int:
         """根据 SkillOpt `LRScheduler` 计算指定技能当前步的文本学习率（允许最大编辑条数）。"""
         step = self._step_counts.get(name, 0) + 1
         return self.scheduler.get_lr(step)
 
-    @staticmethod
-    def _violated_focus_items(snap, candidate_body: str) -> list[str]:
-        """校验 SkillDiff 标注的 `**[FOCUS]**` 专家条目是否在候选正文中被删除或损坏。"""
-        if not getattr(snap, "focus_items", ()):
-            return []
-        normalized_body = re.sub(r"\s+", " ", candidate_body.replace(MARK, ""))
-        return [item for item in snap.focus_items if item not in normalized_body]
+    def _protected_focus(self, snap: SkillSnapshot) -> Counter:
+        """Use the committed audit history as an independent protection list."""
+        key = sha(str(snap.path) + "\0" + snap.name)
+        protected = Counter(snap.focus_items)
+        for root in (*self.legacy_roots, self.root):
+            for event in self._read_records(root / key / "provenance.jsonl"):
+                if event.get("status") in {"focus_baseline", "updated"}:
+                    protected |= Counter(event.get("protected_focus", ()))
+        return protected
+
+    def _check_focus(self, snap, candidate):
+        missing = self._protected_focus(snap) - Counter(candidate.focus_items)
+        if missing:
+            raise ValueError("SkillDiff [FOCUS] clause removed or altered: " + next(iter(missing))[:80])
 
     def apply(
         self,
@@ -425,6 +602,7 @@ class EvolutionStore:
         _prepare_only: bool = False,
         _validation: str = "unvalidated",
         _expected_resources=None,
+        _expected_target=None,
     ):
         """应用 SkillOpt 有界编辑补丁（`append`/`insert_after`/`replace`/`delete`）更新技能。
 
@@ -432,66 +610,65 @@ class EvolutionStore:
             1. 权限门槛：`acceptEdits` / `bypassPermissions` 或显式 `authorized=True`；
             2. 编辑预算：由 `SkillOpt` `LRScheduler`（或 `max_edits`）限制单步编辑操作数；
             3. `base_hash` OCC 冲突检测与资源防漂移校验；
-            4. SkillDiff 护栏：未经外部验证通过（`_validation != "validated"`）时，禁止删改 `**[FOCUS]**` 专家条目。
+            4. SkillDiff 护栏适用于每个候选，包括通过评估的候选。
         """
         event_id = event_id or uuid.uuid4().hex
         with self._lock:
             if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
                 return self._reject(name, event_id, "Permission required", record=False)
             completed = self._completed(name, event_id)
-            if completed:
+            if completed and not _prepare_only:
                 return completed
             try:
                 snap = self.skills.load(name)
+                if _expected_target is not None and snap.identity() != _expected_target.identity():
+                    raise ValueError("Pinned skill changed")
                 if _expected_resources is not None and snap.resources != _expected_resources:
                     raise ValueError("Resource drift during validation")
                 if base_hash != snap.content_hash:
                     raise ValueError("Base hash conflict")
                 if not isinstance(edits, (list, tuple)) or not edits:
                     raise ValueError("At least one edit is required")
-                budget = max_edits if max_edits is not None else self.current_edit_budget(name)
+                budget = self.current_edit_budget(name)
+                if max_edits is not None:
+                    if type(max_edits) is not int or max_edits < 1:
+                        raise ValueError("Invalid edit budget")
+                    budget = min(budget, max_edits)
                 if len(edits) > budget:
                     raise ValueError(f"Edit count {len(edits)} exceeds SkillOpt lr budget {budget}")
                 normalized_edits = [_normalize_edit(e) for e in edits]
+                if any(len(edit.target.encode("utf-8")) + len(edit.content.encode("utf-8"))
+                       > self.max_edit_bytes for edit in normalized_edits):
+                    raise ValueError(f"Edit exceeds {self.max_edit_bytes} UTF-8 bytes")
                 body, reports = apply_patch_with_report(
                     snap.body, Patch(edits=normalized_edits, reasoning=reason)
                 )
                 if not any(r.get("status", "").startswith("applied_") for r in reports):
                     raise ValueError("No edit matched target or produced a change")
-                if _validation != "validated":
-                    violated = self._violated_focus_items(snap, body)
-                    if violated:
-                        reason_msg = f"Unvalidated edit alters SkillDiff [FOCUS] item: {violated[0][:80]}"
-                        rejection = self._reject(name, event_id, reason_msg)
-                        rejection["failure_kind"] = "focus_item_violation"
-                        rejection["violated_focus_items"] = violated
-                        self._save_rejected_edit(
-                            name,
-                            {
-                                "event_id": event_id,
-                                "reason": "focus_item_violation",
-                                "edits_summary": json.dumps([e.to_dict() for e in normalized_edits], ensure_ascii=False)[:800],
-                                "failed_cases": [],
-                                "skill_version": snap.version,
-                            },
-                        )
-                        return rejection
-                res = self._publish(
-                    snap,
-                    body,
-                    event_id,
-                    description,
-                    when_to_use,
-                    reason,
-                    _prepare_only,
-                    _validation,
+                candidate = self._prepare_update(snap, body, description, when_to_use)
+                try:
+                    self._check_focus(snap, candidate)
+                except ValueError as error:
+                    rejection = self._reject(name, event_id, str(error), record=False)
+                    rejection["failure_kind"] = "focus_item_violation"
+                    if not _prepare_only:
+                        self._record(name, rejection)
+                    self._save_rejected_edit(name, {
+                        "event_id": event_id,
+                        "reason": "focus_item_violation",
+                        "edits_summary": json.dumps([e.to_dict() for e in normalized_edits], ensure_ascii=False)[:800],
+                        "skill_version": snap.version,
+                    })
+                    return rejection
+                res = candidate if _prepare_only else self._commit(
+                    snap, candidate, event_id, reason, _validation,
                 )
                 if not _prepare_only and isinstance(res, dict) and res.get("status") == "updated":
                     self._step_counts[name] = self._step_counts.get(name, 0) + 1
                     res["edit_reports"] = reports
                 return res
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
-                return self._reject(name, event_id, str(error))
+                return self._reject(name, event_id, str(error), record=not _prepare_only)
 
     def apply_learned_edits(
         self,
@@ -538,126 +715,230 @@ class EvolutionStore:
             except (ValueError, KeyError, TypeError, OSError) as error:
                 return self._reject(name, event_id, str(error))
 
+    def _annotation_candidate(self, snap, coverage):
+        original = snap.raw.decode("utf-8")
+        marked = mark_new_items(original, coverage)
+        if marked == original:
+            return None
+        front, body = split_document(marked)
+        version = self._next_version(snap.version)
+        if not front:
+            return self._prepare(snap, body, version, snap.description, snap.when_to_use)
+        matches = list(re.finditer(r"(?m)^([ \t]*version[ \t]*:[ \t]*)[^\r\n]*", front))
+        if matches:
+            effective = matches[-1]
+            front = front[:effective.end(1)] + version + front[effective.end():]
+        else:
+            newline = "\r\n" if front.startswith("---\r\n") else "\n"
+            pos = len("---" + newline)
+            front = front[:pos] + "version: " + version + newline + front[pos:]
+        raw = (front + body).encode("utf-8")
+        normalized = _snapshot_text(raw)
+        metadata, parsed_body = parse_markdown(normalized)
+        return replace(snap, version=version, body=parsed_body, metadata=MappingProxyType(metadata),
+                       raw=raw, content_hash=hashlib.sha256(raw).hexdigest(),
+                       focus_items=extract_focus_items(normalized))
+
     def annotate_skilldiff(
-        self,
-        name: str,
-        coverage: dict[str, int],
-        *,
-        event_id=None,
-        permission_mode: str = "default",
-        authorized: bool = False,
+        self, name: str, coverage: dict[str, int], *, event_id=None,
+        permission_mode: str = "default", authorized: bool = False,
     ):
-        """使用 `SkillDiff` (`skilldiff_vendor/skilldiff.py`) 对先验零覆盖条款就地标注 `**[FOCUS]**`。"""
+        """Import human-approved coverage through the existing manual annotation entry point."""
         event_id = event_id or uuid.uuid4().hex
         with self._lock:
             if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
                 return self._reject(name, event_id, "Permission required", record=False)
             try:
                 snap = self.skills.load(name)
-                raw = snap.path.read_text(encoding="utf-8")
-                items = split_items(raw)
-                marked_raw = mark(raw, items, coverage)
-                _, marked_body = parse_markdown(marked_raw)
-                return self._publish(
-                    snap,
-                    marked_body,
-                    event_id,
-                    None,
-                    None,
-                    "skilldiff_focus_annotation",
-                    False,
-                    "skilldiff",
-                )
+                candidate = self._annotation_candidate(snap, coverage)
+                if candidate is None:
+                    return {"status": "unchanged", "event_id": event_id, "content_hash": snap.content_hash}
+                return self._commit(snap, candidate, event_id, "skilldiff_focus_annotation", "skilldiff")
             except (ValueError, KeyError, TypeError, OSError) as error:
                 return self._reject(name, event_id, str(error))
 
-    def _publish(
-        self,
-        snap,
-        body: str,
-        event_id: str,
-        description=None,
-        when_to_use=None,
-        reason: str = "",
-        prepare_only: bool = False,
-        validation: str = "unvalidated",
-    ):
-        if not body.strip() or any(line.strip() == "---" for line in body.splitlines()):
-            raise ValueError("Invalid body/frontmatter delimiter")
+    async def validate_annotation(self, target, coverage, gate, *, context=None):
+        """Evaluate an explicit offline annotation under the same publication gate."""
+        event_id = uuid.uuid4().hex
+        decision = {"event_id": event_id, "attempt_id": event_id, "target": target.identity(),
+                    "skill_path": str(target.path)}
+        reason = "skilldiff_focus_annotation"
+        try:
+            if self.skills.load(target.name).identity() != target.identity():
+                raise ValueError("Pinned skill changed")
+            candidate = self._annotation_candidate(target, coverage)
+            if candidate is None:
+                return {"status": "unchanged", "event_id": event_id, "content_hash": target.content_hash}
+            self._check_focus(target, candidate)
+            self._save_proposal(decision, {"action": "annotate", "name": target.name, "reasoning": reason,
+                                           "coverage": coverage})
+            report = await self._run_gate(gate, target, candidate, decision, context)
+            if report.get("approved"):
+                return self._commit(target, candidate, event_id, reason, "validated", decision=decision, report=report)
+            status = "deferred" if report.get("execution_failed") else "rejected"
+            reason = report.get("reason", "Validation rejected annotation")
+        except asyncio.CancelledError:
+            self._record(target.name, {**decision, "status": "interrupted", "reason": "Annotation cancelled"})
+            raise
+        except BudgetExceeded:
+            status, reason = "deferred", "Annotation validation budget exhausted"
+        except (ValueError, KeyError, OSError, RuntimeError) as error:
+            status, reason = "conflict", str(error)
+        outcome = {**decision, "status": status, "reason": reason}
+        self._record(target.name, outcome)
+        return outcome
+
+    @staticmethod
+    def _next_version(version: str) -> str:
+        parts = version.split(".")
+        if len(parts) != 3 or not all(x.isascii() and x.isdigit() for x in parts):
+            raise ValueError("Invalid semantic version")
+        return ".".join(parts[:2] + [str(int(parts[2]) + 1)])
+
+    def _prepare_update(self, snap, body, description=None, when_to_use=None):
         description = snap.description if description is None else description
         when_to_use = snap.when_to_use if when_to_use is None else when_to_use
-        if (
-            body == snap.body
-            and description == snap.description
-            and when_to_use == snap.when_to_use
-        ):
+        if (body, description, when_to_use) == (snap.body, snap.description, snap.when_to_use):
             raise ValueError("No effective change")
-        if len(description) > 1024 or len(when_to_use) > 500:
-            raise ValueError("Metadata exceeds character limit")
-        parts = snap.version.split(".")
-        if len(parts) != 3 or not all(x.isdigit() for x in parts):
-            raise ValueError("Invalid semantic version")
-        version = ".".join(parts[:2] + [str(int(parts[2]) + 1)])
-        metadata = {
-            **snap.metadata,
-            "name": snap.name,
-            "version": version,
-            "description": description,
-            "when_to_use": when_to_use,
-        }
-        if snap.context:
-            metadata["context"] = snap.context
-        raw = (
-            "---\n"
-            + "\n".join(k + ": " + json.dumps(v, ensure_ascii=False) for k, v in metadata.items())
-            + "\n---\n"
-            + body
-        )
-        for relative_path in snap.resources:
-            self.skills.read_resource(snap, relative_path)
-        if prepare_only:
-            from .skills import extract_focus_items
+        return self._prepare(snap, body, self._next_version(snap.version), description, when_to_use)
 
-            return replace(
-                snap,
-                body=body,
-                version=version,
-                description=description,
-                when_to_use=when_to_use,
-                metadata=MappingProxyType(metadata),
-                content_hash=sha(raw),
-                focus_items=extract_focus_items(raw),
-            )
-        folder = self._dir(snap.name)
-        old = snap.path.read_text(encoding="utf-8")
-        if sha(old) != snap.content_hash:
-            raise ValueError("Concurrent modification")
-        atomic(folder / (snap.version + ".md"), old)
-        event = {
-            "status": "prepared",
-            "validation": validation,
-            "name": snap.name,
-            "event_id": event_id,
-            "version": version,
-            "base_hash": snap.content_hash,
-            "base_snapshot_path": str((folder / (snap.version + ".md")).resolve()),
-            "snapshot_path": str((folder / (version + ".md")).resolve()),
-            "snapshot_hash": sha(raw),
-            "skill_path": str(snap.path.resolve()),
-            "content_hash": sha(raw),
-            "reason": reason,
+
+    @staticmethod
+    def _prepare(snap, body, version, description, when_to_use):
+        if not isinstance(body, str) or not body.strip() or any(line.strip() == "---" for line in body.splitlines()):
+            raise ValueError("Invalid body/frontmatter delimiter")
+        if not isinstance(description, str) or len(description) > 1024:
+            raise ValueError("Invalid description")
+        if not isinstance(when_to_use, str) or len(when_to_use) > 500:
+            raise ValueError("Invalid when_to_use")
+        metadata = {
+            **{key: value for key, value in snap.metadata.items() if key != "__null_baseline__"},
+            "name": snap.name, "version": version, "description": description, "when_to_use": when_to_use,
         }
-        self._record(snap.name, event)
-        if sha(snap.path.read_text(encoding="utf-8")) != snap.content_hash:
-            raise ValueError("Concurrent modification")
-        atomic(snap.path, raw)
-        result = {**event, "status": "updated", "auxiliary_errors": []}
-        try:
-            atomic(folder / (version + ".md"), raw)
-            self._record(snap.name, result)
-        except Exception as error:
-            result["auxiliary_errors"].append(str(error))
-        return result
+        raw = ("---\n" + "\n".join(k + ": " + json.dumps(v, ensure_ascii=False) for k, v in metadata.items())
+               + "\n---\n" + body).encode("utf-8")
+        return replace(snap, body=body, version=version, description=description, when_to_use=when_to_use,
+                       metadata=MappingProxyType(metadata), raw=raw, content_hash=hashlib.sha256(raw).hexdigest(),
+                       focus_items=extract_focus_items(raw.decode("utf-8")))
+
+    def _publish(self, snap, body, event_id, description=None, when_to_use=None, reason="",
+                 prepare_only=False, validation="unvalidated"):
+        candidate = self._prepare_update(snap, body, description, when_to_use)
+        self._check_focus(snap, candidate)
+        return candidate if prepare_only else self._commit(snap, candidate, event_id, reason, validation)
+
+    def _archive_path(self, key: str, version: str) -> Path:
+        for root in (self.root, *reversed(self.legacy_roots)):
+            path = root / key / (version + ".md")
+            reject_symlinks(path)
+            if path.exists():
+                return path
+        return self.root / key / (version + ".md")
+
+    @staticmethod
+    def _archive_reference(history: list[dict], version: str) -> tuple[str, bool] | None:
+        for event in history:
+            if event.get("status") == "updated" and event.get("version") == version:
+                expected = event.get("snapshot_hash") or event.get("content_hash")
+                if isinstance(expected, str):
+                    return expected, bool(event.get("byte_hash"))
+        for event in history:
+            base_path = event.get("base_snapshot_path")
+            expected = event.get("base_hash")
+            if (event.get("status") in {"prepared", "updated"} and isinstance(base_path, str)
+                    and Path(base_path).name == version + ".md" and isinstance(expected, str)):
+                return expected, bool(event.get("byte_hash"))
+        return None
+
+    @staticmethod
+    def _write_archive(path: Path, raw: bytes) -> None:
+        reject_symlinks(path)
+        if path.exists():
+            if path.read_bytes() != raw:
+                raise ValueError("Skill archive already contains different bytes")
+        else:
+            atomic(path, raw, exclusive=True)
+
+    def _archive_baseline(self, folder: Path, baseline: SkillSnapshot, history: list[dict]) -> Path:
+        path = self._archive_path(folder.name, baseline.version)
+        reference = self._archive_reference(history, baseline.version)
+        if ((path.exists() and path.read_bytes() != baseline.raw)
+                or (reference and _snapshot_digest(baseline.raw, reference[1]) != reference[0])):
+            path = folder / (baseline.version + "-" + baseline.content_hash + ".md")
+        self._write_archive(path, baseline.raw)
+        return path
+
+    def _commit(self, baseline, candidate, event_id, reason, validation, *, decision=None, report=None):
+        """Commit the already prepared and, for automated edits, evaluated bytes."""
+        name, path = candidate.name, candidate.path
+        new = baseline.metadata.get("__null_baseline__") is True
+        with self._lock, file_lock(self.root / ".publish.lock"):
+            history = self._history_for(sha(str(path) + "\0" + name), reconcile=True)
+            reject_symlinks(path)
+            live = self.skills.capture_catalog().get(name)
+            completed = next((
+                entry for entry in reversed(history)
+                if entry.get("event_id") == event_id and entry.get("status") == "updated"
+            ), None)
+            if completed is not None:
+                if completed.get("content_hash") == candidate.content_hash:
+                    return completed
+                raise ValueError("Maintenance event has already published a different candidate")
+            if self._pending_publications(history):
+                raise ValueError("A previous skill publication could not be reconciled")
+            if new:
+                if live is not None or path.exists() or (path.parent.is_dir() and any(path.parent.iterdir())):
+                    raise ValueError("Skill or its resources already exist")
+            elif live is None or baseline.identity() != live.identity():
+                raise ValueError("Pinned skill or resources changed")
+            if hashlib.sha256(candidate.raw).hexdigest() != candidate.content_hash:
+                raise ValueError("Candidate bytes do not match their digest")
+            if candidate.path != baseline.path or candidate.resources != baseline.resources:
+                raise ValueError("Candidate identity or resources changed")
+            if report is not None:
+                self._check_report(report, baseline, candidate)
+                if (report.get("event_id") != event_id or decision is None
+                        or report.get("proposal_hash") != decision.get("proposal_hash")
+                        or report != self._decision_artifact(decision, "validation_report_ref", "validation")
+                        or not self._decision_artifact(decision, "proposal_ref", "proposals")):
+                    raise ValueError("Validation report belongs to a different proposal")
+            elif validation == "validated":
+                raise ValueError("Validated publication requires an evaluation report")
+            if not new:
+                self._check_focus(live, candidate)
+            for relative in candidate.resources:
+                read_skill_resource(candidate, relative)
+            folder = self._dir(name, str(path))
+            existing_archive = self._archive_path(folder.name, candidate.version)
+            reference = self._archive_reference(history, candidate.version)
+            if ((existing_archive.exists() and existing_archive.read_bytes() != candidate.raw)
+                    or (reference and _snapshot_digest(candidate.raw, reference[1]) != reference[0])):
+                raise ValueError("Candidate version is already archived with different contents")
+            snapshot_path = folder / (candidate.version + ".md")
+            event = {
+                **(decision or {}),
+                "status": "prepared", "validation": validation, "name": name, "event_id": event_id,
+                "version": candidate.version, "base_hash": None if new else baseline.content_hash,
+                "snapshot_path": str(snapshot_path), "snapshot_hash": candidate.content_hash,
+                "skill_path": str(path), "content_hash": candidate.content_hash, "reason": reason,
+                "byte_hash": True, "protected_focus": list(candidate.focus_items),
+                "resources": dict(candidate.resources),
+            }
+            if not new:
+                base_path = self._archive_baseline(folder, baseline, history)
+                event["base_snapshot_path"] = str(base_path)
+            self._record(name, event)
+            if not new:
+                if self.skills.load(name).identity() != baseline.identity() or path.read_bytes() != baseline.raw:
+                    raise ValueError("Concurrent modification")
+            atomic(path, candidate.raw, exclusive=new)
+            result = {**event, "status": "updated", "auxiliary_errors": []}
+            try:
+                self._write_archive(snapshot_path, candidate.raw)
+                self._record(name, result)
+            except Exception as error:
+                result["auxiliary_errors"].append(str(error))
+            return result
 
     def rollback(self, name: str, version: str, event_id=None, permission_mode: str = "default", authorized: bool = False):
         """基于历史归档快照将技能安全回滚至指定版本并递增 SemVer 补丁号。"""
@@ -671,9 +952,15 @@ class EvolutionStore:
             try:
                 if not version or any(c not in "0123456789." for c in version):
                     raise ValueError("Invalid version")
-                metadata, body = parse_markdown((self._dir(name) / (version + ".md")).read_text(encoding="utf-8"))
+                baseline = self.skills.load(name)
+                key = sha(str(baseline.path) + "\0" + name)
+                raw = self._archive_path(key, version).read_bytes()
+                reference = self._archive_reference(self._history_for(key), version)
+                if reference and _snapshot_digest(raw, reference[1]) != reference[0]:
+                    raise ValueError("Rollback snapshot does not match its recorded digest")
+                metadata, body = parse_markdown(_snapshot_text(raw))
                 return self._publish(
-                    self.skills.load(name),
+                    baseline,
                     body,
                     event_id,
                     metadata.get("description", ""),
@@ -692,320 +979,289 @@ class EvolutionStore:
             result["auxiliary_errors"] = [str(error)]
         return result
 
+    def _null_baseline(self, name):
+        if not is_skill_name(name):
+            raise ValueError("Invalid new skill name")
+        path = self.skills.project_skills / name / "SKILL.md"
+        reject_symlinks(path)
+        return SkillSnapshot(
+            name=name, path=path, version="0.0.0", description="", when_to_use="", body="",
+            content_hash=sha(""), resources=MappingProxyType({}),
+            metadata=MappingProxyType({"__null_baseline__": True}),
+        )
+
     def create(
-        self,
-        name: str,
-        body: str,
-        description: str = "",
-        when_to_use: str = "",
-        permission_mode: str = "default",
-        authorized: bool = False,
-        event_id=None,
+        self, name: str, body: str, description: str = "", when_to_use: str = "",
+        permission_mode: str = "default", authorized: bool = False, event_id=None,
         _validation: str = "unvalidated",
     ):
-        """安全创建全新技能并写入 `1.0.0` 初始版本与不可变快照。"""
+        """Create a skill through the existing explicitly authorized store entry point."""
         event_id = event_id or uuid.uuid4().hex
-        with self._lock:
-            if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
-                return self._reject(name, event_id, "Permission required", record=False)
+        if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
+            return self._reject(name, event_id, "Permission required", record=False)
+        try:
+            baseline = self._null_baseline(name)
             completed = self._completed(name, event_id)
             if completed:
                 return completed
-            if (
-                not name
-                or name in (".", "..")
-                or "/" in name
-                or "\\" in name
-                or not body.strip()
-                or any(x.strip() == "---" for x in body.splitlines())
-                or len(description) > 1024
-                or len(when_to_use) > 500
-            ):
-                return self._reject(name, event_id, "Invalid new skill")
-            path = self.skills.root / ".weyra" / "skills" / name / "SKILL.md"
-            try:
-                reject_symlinks(path)
-            except ValueError as error:
-                return self._reject(name, event_id, str(error))
-            if path.exists() or name in self.skills.capture_catalog():
-                return self._reject(name, event_id, "Skill exists")
-            raw = (
-                "---\n"
-                + "\n".join(
-                    k + ": " + json.dumps(v, ensure_ascii=False)
-                    for k, v in dict(
-                        name=name, version="1.0.0", description=description, when_to_use=when_to_use
-                    ).items()
-                )
-                + "\n---\n"
-                + body
-            )
-            event = {
-                "status": "prepared",
-                "validation": _validation,
-                "event_id": event_id,
-                "name": name,
-                "version": "1.0.0",
-                "content_hash": sha(raw),
-                "base_hash": None,
-                "skill_path": str(path.resolve()),
-                "snapshot_path": str((self._dir(name) / "1.0.0.md").resolve()),
-                "snapshot_hash": sha(raw),
-            }
-            try:
-                atomic(self._dir(name) / "1.0.0.md", raw)
-                self._record(name, event)
-                atomic(path, raw)
-            except (OSError, ValueError, RuntimeError) as error:
-                return self._reject(name, event_id, str(error))
-            result = {**event, "status": "updated", "auxiliary_errors": []}
-            try:
-                self._record(name, result)
-            except Exception as error:
-                result["auxiliary_errors"].append(str(error))
-            return result
+            candidate = self._prepare(baseline, body, "1.0.0", description, when_to_use)
+            return self._commit(baseline, candidate, event_id, "", _validation)
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+            return self._reject(name, event_id, str(error))
+
+    def resolve_maintenance(self, evidence, catalog=None) -> SkillResolution:
+        """Resolve maintenance from host evidence, then check used snapshots for drift."""
+        catalog = self.skills.capture_catalog() if catalog is None else catalog
+        query = " ".join(str(evidence.get(field, "")) for field in ("user", "feedback"))
+        used = evidence.get("used_skill_ids", ())
+        if not isinstance(used, (list, tuple)) or any(not isinstance(name, str) for name in used):
+            return SkillResolution(None, (), "stale_target", "used_ids")
+        resolved = self.skills.resolve_target(query, evidence.get("skill_id"), used, catalog)
+        if resolved.target is not None and resolved.source == "used_ids" and "used_skill_snapshots" in evidence:
+            if resolved.target.identity() not in evidence["used_skill_snapshots"]:
+                return SkillResolution(None, resolved.candidates, "stale_target", resolved.source)
+        return resolved
+
+    def _bind_new_skill(self, event_id, target):
+        path = self.root / "evidence.jsonl"
+        reject_symlinks(path)
+        with file_lock(self.root / ".evidence.lock"):
+            prior = next((row["creation_target"] for row in self._read_records(path)
+                          if row.get("event_id") == event_id and "creation_target" in row), None)
+            if prior is None:
+                self._append_record(path, {"event_id": event_id, "creation_target": target.identity()})
+            elif prior != target.identity():
+                raise ValueError("Maintenance event already identifies a different new skill")
 
     async def maintain(
-        self,
-        window,
-        model_call,
-        permission_mode: str = "default",
-        authorized: bool = False,
-        event_id=None,
-        evidence=None,
-        target_snapshot=None,
-        validation_gate=None,
-        resolution=None,
-        run_context=None,
+        self, window, model_call, permission_mode: str = "default", authorized: bool = False,
+        event_id=None, evidence=None, target_snapshot=None, validation_gate=None,
+        resolution=None, run_context=None,
     ):
-        """SkillOpt 闭环维护：固化证据 -> 生成有界编辑提议 -> `SkillValidationGate` 评测 -> 门控合入或拒绝记录。"""
+        """Freeze a maintenance decision, evaluate the candidate and audit its terminal outcome."""
         event_id = event_id or uuid.uuid4().hex
-        if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
-            return {
-                "status": "rejected",
-                "event_id": event_id,
-                "reason": "Permission required",
-                "failure_kind": "failure_to_apply",
-            }
-        catalog = self.skills.capture_catalog() if target_snapshot is None else None
+        attempt_id = uuid.uuid4().hex
         frozen_window = json.loads(json.dumps(window, ensure_ascii=False))
-        frozen_evidence = json.loads(
-            json.dumps(evidence if evidence is not None else window, ensure_ascii=False)
-        )
-        source_record = {
-            "event_id": event_id,
-            "resolution": resolution,
-            "evidence": frozen_evidence,
-            "target": None
-            if target_snapshot is None
-            else {
-                "name": target_snapshot.name,
-                "path": str(target_snapshot.path),
-                "version": target_snapshot.version,
-                "content_hash": target_snapshot.content_hash,
-            },
-        }
-        evidence_path = self.root / "evidence.jsonl"
-        try:
-            reject_symlinks(evidence_path)
-            with self._lock, evidence_path.open("a", encoding="utf-8") as output:
-                output.write(json.dumps(source_record, ensure_ascii=False) + "\n")
-                output.flush()
-                os.fsync(output.fileno())
-        except (OSError, ValueError) as error:
-            return {
-                "status": "rejected",
-                "event_id": event_id,
-                "reason": str(error),
-                "failure_kind": "failure_to_apply",
-            }
+        frozen_evidence = json.loads(json.dumps(evidence if evidence is not None else window, ensure_ascii=False))
+        decision = {"event_id": event_id, "attempt_id": attempt_id}
+        name = "_maintenance"
 
-        proposal = await model_call(frozen_window)
-        if not proposal:
-            proposal = {"action": "discard"}
-        proposal_text = json.dumps(
-            {"event_id": event_id, "proposal": proposal, "target": source_record["target"]},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        proposal_path = self.root / "proposals" / (sha(str(event_id)) + "-" + sha(proposal_text) + ".json")
-        atomic(proposal_path, proposal_text)
-        if self.session is not None:
-            self.session.append(
-                "skill_proposal",
-                {
-                    "event_id": event_id,
-                    "proposal_ref": str(proposal_path),
-                    "proposal_hash": sha(proposal_text),
-                },
-                checkpoint=True,
-            )
-        if not isinstance(proposal, dict):
-            return self._reject("_maintenance", event_id, "Invalid model proposal")
-        proposal = dict(proposal)
-        action = proposal.pop("action", "apply")
-        name = proposal.pop("name", None)
-        for reserved in ("event_id", "authorized", "permission_mode", "base_hash", "content_hash", "_prepare_only", "_validation", "_expected_resources"):
-            proposal.pop(reserved, None)
-        reason = proposal.pop("reasoning", proposal.pop("reason", ""))
-        if action == "discard":
-            return self.discard(name or "_maintenance", event_id=event_id, reason=reason)
-        if not isinstance(name, str) or not name:
-            return self._reject("_maintenance", event_id, "A skill name is required")
-        if resolution is not None and resolution.get("reason") == "ambiguous":
-            return self._reject(name, event_id, "Ambiguous skill target; abstaining")
-        if action == "apply":
-            if target_snapshot is not None and name != target_snapshot.name:
-                return self._reject(name, event_id, "Proposal target differs from pinned skill")
-            target = target_snapshot if target_snapshot is not None else catalog.get(name)
-            if target is None:
-                return self._reject(name, event_id, "No program-pinned target")
-            proposal["base_hash"] = target.content_hash
-            proposal["reason"] = reason
-            name = target.name
-        elif action == "create":
-            if name in self.skills.capture_catalog():
-                return self._reject(name, event_id, "Create requires a new skill")
-        else:
-            return self._reject(name, event_id, "Unknown maintenance action")
-        proposal.update(name=name, event_id=event_id, permission_mode=permission_mode, authorized=authorized)
-
-        async with self._async_locks.setdefault(name, asyncio.Lock()):
+        def finish(status, reason, **extra):
+            event = {**decision, "name": name, "status": status, "reason": reason,
+                     **{key: value for key, value in extra.items() if key != "validation_report"}}
+            result = {**event, **extra}
             try:
-                if action == "create":
-                    if validation_gate is None:
-                        return self.create(**proposal)
-                    if not getattr(validation_gate, "supports_null_baseline", False):
-                        return self._reject(name, event_id, "Creation requires a baseline-capable validation gate")
-                    description_val = proposal.get("description", "")
-                    when_val = proposal.get("when_to_use", "")
-                    body_val = proposal.get("body", "")
-                    if (
-                        not name
-                        or name in (".", "..")
-                        or "/" in name
-                        or "\\" in name
-                        or not isinstance(body_val, str)
-                        or not body_val.strip()
-                        or any(x.strip() == "---" for x in body_val.splitlines())
-                        or not isinstance(description_val, str)
-                        or len(description_val) > 1024
-                        or not isinstance(when_val, str)
-                        or len(when_val) > 500
+                self._record(name, event)
+            except (OSError, RuntimeError, ValueError) as error:
+                result["auxiliary_errors"] = [str(error)]
+            return result
+
+        if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
+            return finish("rejected", "Permission required")
+
+        try:
+            catalog = self.skills.capture_catalog()
+            resolved = self.resolve_maintenance(frozen_evidence, catalog)
+            target = target_snapshot if target_snapshot is not None else resolved.target
+            if target is not None:
+                name = target.name
+                decision["target"] = target.identity()
+                decision["skill_path"] = str(target.path)
+            source_record = {
+                **decision, "evidence": frozen_evidence,
+                "resolution": resolution or {"source": resolved.source, "reason": resolved.reason,
+                                             "candidates": [item.name for item in resolved.candidates]},
+            }
+            evidence_path = self.root / "evidence.jsonl"
+            reject_symlinks(evidence_path)
+            with file_lock(self.root / ".evidence.lock"):
+                event_records = [row for row in self._read_records(evidence_path) if row.get("event_id") == event_id]
+                existing = next((row for row in event_records if "evidence" in row), None)
+                if existing is not None:
+                    if existing.get("evidence") != frozen_evidence:
+                        return finish("conflict", "Maintenance event already identifies different inputs")
+                    created = next((row["creation_target"] for row in event_records if "creation_target" in row), None)
+                    if created:
+                        key = sha(created["path"] + "\0" + created["name"])
+                        completed = self._completed_for(key, event_id)
+                        if completed:
+                            return completed
+                    existing_target = existing.get("target") or {}
+                    resolved_target = source_record.get("target") or {}
+                    if resolved.source == "used_ids" and resolved.reason == "stale_target" and len(resolved.candidates) == 1:
+                        current = resolved.candidates[0]
+                        if (existing_target.get("path") == str(current.path)
+                                and existing_target.get("name") == current.name
+                                and (target_snapshot is None or resolved_target == existing_target)):
+                            key = sha(str(current.path) + "\0" + current.name)
+                            completed = self._completed_for(key, event_id)
+                            if completed and completed.get("base_hash") == existing_target.get("content_hash"):
+                                return completed
+                    if existing_target.get("path") != resolved_target.get("path"):
+                        return finish("conflict", "Maintenance event already identifies different inputs")
+                    if existing_target != resolved_target:
+                        completed = self._completed(name, event_id)
+                        if completed and completed.get("base_hash") == existing_target.get("content_hash"):
+                            return completed
+                        return finish("conflict", "Maintenance event already identifies a different skill version")
+                self._append_record(evidence_path, source_record)
+
+            if (resolution or {}).get("reason") in {"ambiguous", "stale_target"}:
+                return finish("deferred", resolution["reason"])
+            if resolved.reason == "stale_target" or (
+                resolved.reason == "ambiguous" and (target_snapshot is None or resolved.source == "used_ids")
+            ):
+                return finish("deferred", resolved.reason)
+            if target is not None:
+                completed = self._completed(name, event_id)
+                if completed:
+                    return completed
+                if (catalog.get(name) is None or catalog[name].identity() != target.identity()
+                        or (resolved.source in {"explicit_id", "used_ids"} and resolved.target != target)):
+                    return finish("conflict", "Pinned skill changed")
+                with self._lock, file_lock(self.root / ".publish.lock"):
+                    if target.focus_items and not any(
+                        event.get("status") in {"focus_baseline", "updated"} and "protected_focus" in event
+                        for event in self.history(name)
                     ):
-                        return self._reject(name, event_id, "Invalid new skill")
-                    from .skills import SkillSnapshot, extract_focus_items
+                        self._record(name, {"status": "focus_baseline", "skill_path": str(target.path),
+                                            "event_id": event_id, "protected_focus": list(target.focus_items)})
+            edit_budget = self.current_edit_budget(name) if target is not None else 1
+            frozen_window["_maintenance"] = {"target": target, "edit_budget": edit_budget, "catalog": catalog}
+            proposed = await model_call(frozen_window) or {"action": "discard"}
+            self._save_proposal(decision, proposed)
+            if not isinstance(proposed, dict):
+                return finish("rejected", "Invalid model proposal")
+            action = proposed.get("action", "apply")
+            reason = proposed.get("reasoning", proposed.get("reason", ""))
+            reason = reason if isinstance(reason, str) else ""
+            if action == "discard":
+                return finish("discarded", reason)
+            proposed_name = proposed.get("name")
+            if not is_skill_name(proposed_name):
+                return finish("rejected", "A valid skill name is required")
 
-                    skill_path = (self.skills.root / ".weyra" / "skills" / name / "SKILL.md").resolve()
-                    raw_new = (
-                        "---\n"
-                        + "\n".join(
-                            k + ": " + json.dumps(v, ensure_ascii=False)
-                            for k, v in dict(
-                                name=name,
-                                version="1.0.0",
-                                description=description_val,
-                                when_to_use=when_val,
-                            ).items()
-                        )
-                        + "\n---\n"
-                        + body_val
-                    )
-                    null_baseline = SkillSnapshot(
-                        name=name,
-                        path=skill_path,
-                        version="0.0.0",
-                        description="",
-                        when_to_use="",
-                        body="",
-                        content_hash=sha(""),
-                        resources=MappingProxyType({}),
-                        metadata=MappingProxyType({"__null_baseline__": True}),
-                    )
-                    candidate = SkillSnapshot(
-                        name=name,
-                        path=skill_path,
-                        version="1.0.0",
-                        description=description_val,
-                        when_to_use=when_val,
-                        body=body_val,
-                        content_hash=sha(raw_new),
-                        resources=MappingProxyType({}),
-                        focus_items=extract_focus_items(raw_new),
-                    )
-                    scores, report_path = await self._run_gate(
-                        validation_gate, null_baseline, candidate, event_id, run_context
-                    )
-                    if not scores.get("approved"):
-                        reason_rej = scores.get("reason", "Validation gate rejected new skill")
-                        res = self._reject(name, event_id, reason_rej)
-                        res.update(validation_report=scores, validation_report_ref=str(report_path))
-                        return res
-                    res = self.create(**proposal, _validation="validated")
-                    res.update(validation_report=scores, validation_report_ref=str(report_path))
-                    return res
+            if action == "apply":
+                if target is None or proposed_name != target.name:
+                    return finish("rejected", "Proposal does not match a pinned skill")
+            elif action == "create":
+                if target is not None or resolved.candidates or proposed_name in catalog:
+                    return finish("rejected", "Create requires a new skill")
+                name = proposed_name
+                target = self._null_baseline(name)
+                decision["skill_path"] = str(target.path)
+                self._bind_new_skill(event_id, target)
+            else:
+                return finish("rejected", "Unknown maintenance action")
 
-                # action == "apply"
+            async with self._async_locks.setdefault(name, asyncio.Lock()):
+                completed = self._completed(name, event_id)
+                if completed:
+                    return completed
+                if action == "apply":
+                    candidate = self.apply(
+                        name, proposed.get("edits"), event_id=event_id, base_hash=target.content_hash,
+                        description=proposed.get("description"), when_to_use=proposed.get("when_to_use"),
+                        reason=reason, permission_mode=permission_mode, authorized=authorized,
+                        max_edits=edit_budget, _prepare_only=True, _expected_target=target,
+                    )
+                    if isinstance(candidate, dict):
+                        return finish("rejected", candidate["reason"], failure_kind=candidate.get("failure_kind"))
+                    if Counter(candidate.focus_items) - Counter(target.focus_items):
+                        return finish("rejected", "Only explicit expert annotation can add FOCUS clauses")
+                else:
+                    candidate = self._prepare(target, proposed.get("body"), "1.0.0",
+                                              proposed.get("description", ""), proposed.get("when_to_use", ""))
+                    if candidate.focus_items:
+                        return finish("rejected", "Only explicit expert annotation can add FOCUS clauses")
                 if validation_gate is None:
-                    return self.apply(**proposal)
-                candidate = self.apply(**proposal, _prepare_only=True, _expected_resources=target.resources)
-                if isinstance(candidate, dict):
-                    return candidate
-                try:
-                    scores, report_path = await self._run_gate(
-                        validation_gate, target, candidate, event_id, run_context
-                    )
-                except BudgetExceeded:
-                    raise
-                except Exception as error:
-                    return self._reject(name, event_id, "Validation failed: " + type(error).__name__)
+                    return finish("deferred", "Automated maintenance requires a validation gate")
+                if action == "create" and not getattr(validation_gate, "supports_null_baseline", False):
+                    return finish("rejected", "Creation requires a baseline-capable validation gate")
+
+                scores = await self._run_gate(validation_gate, target, candidate, decision, run_context)
+                result_refs = {"validation_report": scores}
                 if not scores.get("approved"):
                     reason_rej = scores.get("reason", "Validation gate rejected candidate")
-                    res = self._reject(name, event_id, reason_rej)
-                    res.update(validation_report=scores, validation_report_ref=str(report_path))
                     if scores.get("execution_failed"):
-                        return res
-                    failed_cases = [
-                        row.get("id")
-                        for row in scores.get("per_case", ())
-                        if isinstance(row, dict)
-                        and not row.get("candidate", {}).get("passed", True)
-                    ]
-                    self._save_rejected_edit(
-                        name,
-                        {
-                            "event_id": event_id,
-                            "reason": reason_rej,
-                            "gate_action": scores.get("gate_action", "reject"),
+                        return finish("deferred", reason_rej, **result_refs)
+                    if action == "apply":
+                        self._save_rejected_edit(name, {
+                            "event_id": event_id, "reason": reason_rej, "gate_action": scores.get("gate_action", "reject"),
                             "current_score": scores.get("old", {}).get("score"),
                             "candidate_score": scores.get("candidate", {}).get("score"),
-                            "edits_summary": json.dumps(proposal.get("edits", []), ensure_ascii=False)[:800],
-                            "failed_cases": failed_cases,
+                            "edits_summary": json.dumps(proposed.get("edits", []), ensure_ascii=False)[:800],
                             "skill_version": target.version,
-                        },
-                    )
-                    return res
-                if self.skills.load(name).resources != target.resources:
-                    return self._reject(name, event_id, "Resource drift during validation")
-                res = self.apply(**proposal, _validation="validated", _expected_resources=target.resources)
-                res.update(validation_report=scores, validation_report_ref=str(report_path))
-                return res
-            except BudgetExceeded:
-                raise
-            except (TypeError, ValueError) as error:
-                return self._reject(name, event_id, str(error))
+                        })
+                    return finish("rejected", reason_rej, **result_refs)
+                result = self._commit(target, candidate, event_id, reason, "validated", decision=decision, report=scores)
+                if action == "apply":
+                    self._step_counts[name] = self._step_counts.get(name, 0) + 1
+                return {**result, **result_refs}
+        except asyncio.CancelledError:
+            finish("interrupted", "Maintenance cancelled")
+            raise
+        except BudgetExceeded:
+            return finish("deferred", "Maintenance budget exhausted")
+        except ValueError as error:
+            return finish("conflict" if "validation_report_ref" in decision else "rejected", str(error))
+        except Exception as error:
+            return finish("deferred", "Maintenance execution failed: " + type(error).__name__)
 
-    async def _run_gate(self, gate, baseline, candidate, event_id: str, run_context):
-        if hasattr(gate, "evaluate"):
-            scores = await gate.evaluate(baseline, candidate, context=run_context)
-        else:
-            scores = await gate(baseline, candidate)
-        report_path = self.root / "validation" / (sha(str(event_id)) + ".json")
-        atomic(report_path, json.dumps(scores, ensure_ascii=False))
+    def _save_proposal(self, decision, proposal):
+        text = json.dumps({**decision, "proposal": proposal}, ensure_ascii=False, sort_keys=True)
+        path = self.root / "proposals" / (sha(str(decision["event_id"])) + "-" + decision["attempt_id"] + ".json")
+        reject_symlinks(path)
+        atomic(path, text)
+        decision.update(proposal_ref=str(path), proposal_hash=sha(text))
         if self.session is not None:
-            self.session.append(
-                "skill_validation",
-                {"event_id": event_id, "report_ref": str(report_path)},
-                checkpoint=True,
-            )
-        return scores, report_path
+            self.session.append("skill_proposal", dict(decision), checkpoint=True)
+
+    @staticmethod
+    def _check_report(scores, baseline, candidate):
+        if (scores.get("approved") is not True or scores.get("execution_failed") or not scores.get("payload_attested")
+                or scores.get("baseline") != baseline.identity()
+                or scores.get("candidate_identity") != candidate.identity()
+                or not isinstance(scores.get("manifest_hash"), str) or len(scores["manifest_hash"]) != 64):
+            raise ValueError("Validation report does not match the frozen candidate")
+        old, new = scores.get("old", {}), scores.get("candidate", {})
+        cases = scores.get("per_case")
+        if not isinstance(cases, list) or not cases or has_hard_regression(cases):
+            raise ValueError("Validation report is missing comparable hard assertions or has a regression")
+        if (type(old.get("successes")) is not int or type(new.get("successes")) is not int
+                or new["successes"] <= old["successes"]
+                or type(old.get("hard_failures")) is not int or type(new.get("hard_failures")) is not int
+                or new["hard_failures"] > old["hard_failures"]
+                or type(old.get("score")) not in (float, int) or type(new.get("score")) not in (float, int)
+                or not new["score"] > old["score"]):
+            raise ValueError("Validation report does not demonstrate a gain without hard regression")
+
+    async def _run_gate(self, gate, baseline, candidate, decision, run_context):
+        try:
+            evaluate = getattr(gate, "evaluate", None)
+            scores = await evaluate(baseline, candidate, context=run_context) if evaluate else await gate(baseline, candidate)
+            if not isinstance(scores, dict):
+                raise ValueError("Invalid validation report")
+        except asyncio.CancelledError:
+            raise
+        except BudgetExceeded:
+            scores = {"approved": False, "execution_failed": True, "reason": "validation_budget_exhausted"}
+        except Exception as error:
+            scores = {"approved": False, "execution_failed": True,
+                      "reason": "Validation execution failed: " + type(error).__name__}
+        scores = {
+            "baseline": baseline.identity(), "candidate_identity": candidate.identity(),
+            "manifest_hash": getattr(gate, "manifest_hash", None),
+            **scores, "event_id": decision["event_id"], "attempt_id": decision["attempt_id"],
+            "payload_attested": scores.get("baseline") == baseline.identity()
+            and scores.get("candidate_identity") == candidate.identity()
+            and bool(scores.get("manifest_hash")),
+                  "proposal_hash": decision["proposal_hash"]}
+        report_path = self.root / "validation" / (decision["attempt_id"] + ".json")
+        reject_symlinks(report_path)
+        report_text = json.dumps(scores, ensure_ascii=False)
+        atomic(report_path, report_text)
+        decision.update(validation_report_ref=str(report_path), validation_report_hash=sha(report_text))
+        if self.session is not None:
+            self.session.append("skill_validation", dict(decision), checkpoint=True)
+        return scores
