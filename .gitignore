@@ -31,6 +31,9 @@
 !/benchmarks/skills_eval/
 /benchmarks/skills_eval/*
 !/benchmarks/skills_eval/run_benchmark.py
+!/benchmarks/skills_eval/public_adapters.py
+!/benchmarks/skills_eval/skill_up_smoke_test.go
+!/benchmarks/skills_eval/skilllearnbench_runner.py
 
 /.github/*
 !/.github/workflows/

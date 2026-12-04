@@ -26,6 +26,7 @@ import time
 
 from .contracts import Message, PreparedRequest, canonical, new_id
 from .runtime_state import RunContext
+from .skill_replay import redact
 
 # 对齐 microsoft/SkillOpt (`skillopt/types.py`) Edit Schema 的在线维护指令
 MAINTENANCE_INSTRUCTION = """Maintain reusable skills from explicit durable user corrections, execution trace failures, or reusable methods.
@@ -73,8 +74,16 @@ class OnlineSkillEvolution:
                 prepared = window["_maintenance"]
                 target = prepared["target"]
                 catalog = prepared["catalog"]
+                safe_evidence = {}
+                for key, value in evidence.items():
+                    if key in {"used_skill_snapshots", "replay"}:
+                        continue
+                    if key in {"user", "assistant", "feedback"} and isinstance(value, str):
+                        safe_evidence[key] = redact(value)[0]
+                    else:
+                        safe_evidence[key] = value
                 data = {
-                    "evidence": {key: value for key, value in evidence.items() if key != "used_skill_snapshots"},
+                    "evidence": safe_evidence,
                     "available_skills": [
                         {"name": s.name, "description": s.description}
                         for s in [entry for _, entry in sorted(catalog.items()) if entry.model_invocable][:10]
@@ -84,6 +93,8 @@ class OnlineSkillEvolution:
                     "edit_budget": prepared["edit_budget"],
                     "decision_history": self.evolution.decision_history_prompt(target, evidence) if target else "",
                 }
+                if "allowed_new_skill_names" in prepared:
+                    data["allowed_new_skill_names"] = list(prepared["allowed_new_skill_names"])
                 model = self.runtime.routes.get("evolution", self.runtime.resolve("main"))
                 request = PreparedRequest(
                     model,

@@ -123,3 +123,40 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+## Alibaba `skill-up` (Selective Protocol & Observer Patterns)
+
+Weyra selectively adapts credential redaction patterns, reviewable candidate-case
+drafts, named boolean criterion judgment schemas (`criterion_id`, `passed`,
+`evidence`, `failures`), and the offline `exclude-dependencies.yaml` rule-grader
+smoke check from `alibaba/skill-up`, commit
+`4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f`:
+- `plugins/codex-skill-up/scripts/observer.py` (adapted in `weyra/skill_replay.py`)
+- `internal/judge/agent_judge.go` (criterion protocol adapted to Weyra's order-swapped
+  pairwise judge in `weyra/skill_judge.py`; not a verbatim port of the single-arm Go runtime)
+- `examples/code-stats/evals/cases/exclude-dependencies.yaml` (read directly by the
+  upstream Go rule judge through `benchmarks/skills_eval/skill_up_smoke_test.go`)
+Source: https://github.com/alibaba/skill-up/tree/4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f
+License: Apache License 2.0 (see upstream repository `LICENSE`).
+
+
+## SkillLearnBench (Offline Evaluation Adapter Reference)
+
+The optional runner in `benchmarks/skills_eval/skilllearnbench_runner.py`
+registers Weyra in `cxcscmu/SkillLearnBench`, pinned at commit
+`726e1f79b96b0cb3d729d0e55a1c847e0b5353ae` (`agents/__init__.py`,
+`core/eval_runner.py`, and native task suites `github-repo-analytics` and
+`offer-letter-generator`). No upstream SkillLearnBench tasks or verifiers are
+modified or embedded in Weyra's online validation gate.
+Source: https://github.com/cxcscmu/SkillLearnBench/tree/726e1f79b96b0cb3d729d0e55a1c847e0b5353ae
+License: MIT (see upstream repository `LICENSE`).
+
+
+## Research Design References (Non-Ported)
+
+- **SkillHone** (Tencent, EMNLP 2026 Industry Track, arXiv:2606.08671):
+  conceptual reference for persistent decision history retrieval in `weyra/skill_evolution.py`.
+- **LifecycleSkillBench** (arXiv:2611.39662):
+  conceptual reference for separating `affected` repair cases from `protected`
+  retention cases in `weyra/skill_judge.py` (CoordinateClosure is not ported).

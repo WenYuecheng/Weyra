@@ -610,7 +610,13 @@ class SessionStore:
         Raises:
             SessionError: 当目标导出路径试图覆盖正在运行的在线数据库时抛出。
         """
-        text = "".join(canonical(record) + "\n" for record in self.records)
+        from .skill_replay import replay_audit_window
+
+        records = self.records
+        for record in records:
+            if record["kind"] == "pending_window":
+                record["data"] = replay_audit_window(record["data"])
+        text = "".join(canonical(record) + "\n" for record in records)
         if path is not None:
             target = Path(path).resolve()
             if target == self.path.resolve():

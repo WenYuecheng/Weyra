@@ -31,6 +31,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,8 @@ import uuid
 from .frontmatter import atomic, file_lock, parse_markdown, rank, reject_symlinks, sha, tokens
 from .memory import memory_content_allowed
 from .runtime_state import BudgetExceeded
-from .skill_judge import has_hard_regression
+from .skill_judge import EXECUTOR_VERSION, SCORING_VERSION, _task_fingerprint, verify_validation_report
+from .skill_replay import ReplayDraftStore, build_replay_draft, replay_audit_window
 from .skilldiff_vendor.items import split_document, split_items
 from .skilldiff_vendor.skilldiff import BODY_TYPES, mark_new_items
 from .skillopt_vendor.memory import apply_edits_detailed
@@ -159,6 +161,7 @@ class EvolutionStore:
             raise ValueError("max_edit_bytes must be a positive integer")
         self.max_edit_bytes = max_edit_bytes
         self._step_counts: dict[str, int] = {}
+        self.drafts = ReplayDraftStore(self.root / "replay-drafts")
         self.recover()
 
     def _key(self, name: str) -> str:
@@ -524,7 +527,20 @@ class EvolutionStore:
             elif report:
                 category = report.get("reason")
                 outcome_reason = category if category in {
-                    "approved", "no_validation_gain", "hard_failure_regression", "validation_execution_error",
+                    "approved",
+                    "no_validation_gain",
+                    "hard_failure_regression",
+                    "protected_regression",
+                    "development_replay_failed",
+                    "validation_execution_error",
+                    "insufficient_attributed_evidence",
+                    "invalid_protection_baseline",
+                    "invalid_execution_baseline",
+                    "judge_compliance_inconsistent",
+                    "judge_preference_inconsistent",
+                    "judge_response_invalid",
+                    "no_matching_validation_cases",
+                    "no_affected_validation_cases",
                 } else "validation_result"
             else:
                 outcome_reason = self._decision_excerpt(event.get("reason"), 100)
@@ -757,7 +773,7 @@ class EvolutionStore:
             except (ValueError, KeyError, TypeError, OSError) as error:
                 return self._reject(name, event_id, str(error))
 
-    async def validate_annotation(self, target, coverage, gate, *, context=None):
+    async def validate_annotation(self, target, coverage, gate, *, context=None, plan=None, development_plan=None):
         """Evaluate an explicit offline annotation under the same publication gate."""
         event_id = uuid.uuid4().hex
         decision = {"event_id": event_id, "attempt_id": event_id, "target": target.identity(),
@@ -766,16 +782,44 @@ class EvolutionStore:
         try:
             if self.skills.load(target.name).identity() != target.identity():
                 raise ValueError("Pinned skill changed")
+            frozen_plan = plan
+            if (
+                frozen_plan is None
+                and gate is not None
+                and getattr(gate, "is_scoped", False)
+                and callable(getattr(gate, "resolve_plan", None))
+            ):
+                window = gate.freeze_manifest()
+                frozen_plan = gate.resolve_plan(target.name, window=window)
+                development = gate.resolve_plan(target.name, splits=("development",), window=window)
+                development_plan = development if development.cases else None
+            if frozen_plan is not None:
+                self._bind_plan_metadata(decision, frozen_plan, gate, development_plan)
+                blocked = frozen_plan.reason or (development_plan.reason if development_plan else "")
+                if blocked:
+                    outcome = {**decision, "status": "deferred", "reason": blocked}
+                    self._record(target.name, outcome)
+                    return outcome
             candidate = self._annotation_candidate(target, coverage)
             if candidate is None:
                 return {"status": "unchanged", "event_id": event_id, "content_hash": target.content_hash}
             self._check_focus(target, candidate)
             self._save_proposal(decision, {"action": "annotate", "name": target.name, "reasoning": reason,
                                            "coverage": coverage})
-            report = await self._run_gate(gate, target, candidate, decision, context)
+            report = await self._run_gate(
+                gate, target, candidate, decision, context, plan=frozen_plan, development_plan=development_plan,
+            )
             if report.get("approved"):
-                return self._commit(target, candidate, event_id, reason, "validated", decision=decision, report=report)
-            status = "deferred" if report.get("execution_failed") else "rejected"
+                result = self._commit(
+                    target, candidate, event_id, reason, "validated",
+                    decision=decision, report=report, plan=frozen_plan, development_plan=development_plan, gate=gate,
+                )
+                if result.get("status") == "updated":
+                    record_pub = getattr(gate, "record_published", None)
+                    if callable(record_pub):
+                        record_pub(candidate, report)
+                return result
+            status = "deferred" if (report.get("execution_failed") or report.get("deferred")) else "rejected"
             reason = report.get("reason", "Validation rejected annotation")
         except asyncio.CancelledError:
             self._record(target.name, {**decision, "status": "interrupted", "reason": "Annotation cancelled"})
@@ -868,7 +912,10 @@ class EvolutionStore:
         self._write_archive(path, baseline.raw)
         return path
 
-    def _commit(self, baseline, candidate, event_id, reason, validation, *, decision=None, report=None):
+    def _commit(
+        self, baseline, candidate, event_id, reason, validation, *,
+        decision=None, report=None, plan=None, development_plan=None, gate=None,
+    ):
         """Commit the already prepared and, for automated edits, evaluated bytes."""
         name, path = candidate.name, candidate.path
         new = baseline.metadata.get("__null_baseline__") is True
@@ -896,9 +943,11 @@ class EvolutionStore:
             if candidate.path != baseline.path or candidate.resources != baseline.resources:
                 raise ValueError("Candidate identity or resources changed")
             if report is not None:
-                self._check_report(report, baseline, candidate)
+                self._check_report(report, baseline, candidate, decision, plan=plan,
+                                   development_plan=development_plan, gate=gate)
                 if (report.get("event_id") != event_id or decision is None
                         or report.get("proposal_hash") != decision.get("proposal_hash")
+                        or (plan is not None and decision.get("window_hash") != plan.version)
                         or report != self._decision_artifact(decision, "validation_report_ref", "validation")
                         or not self._decision_artifact(decision, "proposal_ref", "proposals")):
                     raise ValueError("Validation report belongs to a different proposal")
@@ -1041,7 +1090,7 @@ class EvolutionStore:
         """Freeze a maintenance decision, evaluate the candidate and audit its terminal outcome."""
         event_id = event_id or uuid.uuid4().hex
         attempt_id = uuid.uuid4().hex
-        frozen_window = json.loads(json.dumps(window, ensure_ascii=False))
+        frozen_window = replay_audit_window(json.loads(json.dumps(window, ensure_ascii=False)))
         frozen_evidence = json.loads(json.dumps(evidence if evidence is not None else window, ensure_ascii=False))
         decision = {"event_id": event_id, "attempt_id": attempt_id}
         name = "_maintenance"
@@ -1068,7 +1117,7 @@ class EvolutionStore:
                 decision["target"] = target.identity()
                 decision["skill_path"] = str(target.path)
             source_record = {
-                **decision, "evidence": frozen_evidence,
+                **decision, "evidence": replay_audit_window(frozen_evidence),
                 "resolution": resolution or {"source": resolved.source, "reason": resolved.reason,
                                              "candidates": [item.name for item in resolved.candidates]},
             }
@@ -1078,7 +1127,7 @@ class EvolutionStore:
                 event_records = [row for row in self._read_records(evidence_path) if row.get("event_id") == event_id]
                 existing = next((row for row in event_records if "evidence" in row), None)
                 if existing is not None:
-                    if existing.get("evidence") != frozen_evidence:
+                    if replay_audit_window(existing["evidence"]) != source_record["evidence"]:
                         return finish("conflict", "Maintenance event already identifies different inputs")
                     created = next((row["creation_target"] for row in event_records if "creation_target" in row), None)
                     if created:
@@ -1119,6 +1168,17 @@ class EvolutionStore:
                 if (catalog.get(name) is None or catalog[name].identity() != target.identity()
                         or (resolved.source in {"explicit_id", "used_ids"} and resolved.target != target)):
                     return finish("conflict", "Pinned skill changed")
+                if "replay" in frozen_evidence and frozen_evidence.get("feedback"):
+                    try:
+                        draft = build_replay_draft(
+                            self.skills.root, frozen_evidence, skill_id=target.name
+                        )
+                        self.drafts.save(draft)
+                        decision["replay_draft_id"] = draft["id"]
+                    except (OSError, ValueError, TypeError) as error:
+                        self.auxiliary_errors.append(
+                            "Unable to save replay draft: " + type(error).__name__
+                        )
                 with self._lock, file_lock(self.root / ".publish.lock"):
                     if target.focus_items and not any(
                         event.get("status") in {"focus_baseline", "updated"} and "protected_focus" in event
@@ -1127,7 +1187,72 @@ class EvolutionStore:
                         self._record(name, {"status": "focus_baseline", "skill_path": str(target.path),
                                             "event_id": event_id, "protected_focus": list(target.focus_items)})
             edit_budget = self.current_edit_budget(name) if target is not None else 1
-            frozen_window["_maintenance"] = {"target": target, "edit_budget": edit_budget, "catalog": catalog}
+            frozen_plan = None
+            source_plan = None
+            development_plan = None
+            allowed_new_names: list[str] | None = None
+            scoped_gate = (
+                validation_gate is not None
+                and getattr(validation_gate, "is_scoped", False)
+                and callable(getattr(validation_gate, "resolve_plan", None))
+            )
+            exclude_turn_id = frozen_evidence.get("turn_id")
+            if not exclude_turn_id and isinstance(frozen_evidence.get("replay"), dict):
+                exclude_turn_id = frozen_evidence["replay"].get("turn_id")
+            exclude_fp = None
+            if isinstance(frozen_evidence.get("user"), str) and frozen_evidence["user"].strip():
+                replay_files = {}
+                if isinstance(frozen_evidence.get("replay"), dict):
+                    replay_files = {
+                        p: t
+                        for p, t in frozen_evidence["replay"].get("files", {}).items()
+                        if t is not None
+                    }
+                exclude_fp = _task_fingerprint({"prompt": frozen_evidence["user"], "files": replay_files})
+            if scoped_gate:
+                freeze_manifest = getattr(validation_gate, "freeze_manifest", None)
+                manifest_window = freeze_manifest() if callable(freeze_manifest) else None
+                if target is not None:
+                    frozen_plan = validation_gate.resolve_plan(
+                        target.name,
+                        splits=("validation",),
+                        window=manifest_window,
+                        exclude_turn_id=exclude_turn_id,
+                        exclude_task_fingerprint=exclude_fp,
+                    )
+                    if frozen_plan.reason:
+                        return finish("deferred", frozen_plan.reason)
+                    dev_candidate = validation_gate.resolve_plan(
+                        target.name, splits=("development",), window=manifest_window,
+                    )
+                    if dev_candidate.cases:
+                        if dev_candidate.reason:
+                            return finish("deferred", dev_candidate.reason)
+                        development_plan = dev_candidate
+                    self._bind_plan_metadata(decision, frozen_plan, validation_gate, development_plan)
+                else:
+                    source_plan = validation_gate.resolve_plan(
+                        None,
+                        splits=("validation",),
+                        window=manifest_window,
+                        exclude_turn_id=exclude_turn_id,
+                        exclude_task_fingerprint=exclude_fp,
+                    )
+                    allowed_new_names = sorted({
+                        case["skill_id"]
+                        for case in source_plan.cases
+                        if case["skill_id"] not in catalog
+                        and case["role"] == "affected"
+                        and case["split"] == "validation"
+                    })
+                    if source_plan.reason or not allowed_new_names:
+                        return finish("deferred", source_plan.reason or "no_matching_validation_cases")
+            frozen_window["_maintenance"] = {
+                "target": target,
+                "edit_budget": edit_budget,
+                "catalog": catalog,
+                **({"allowed_new_skill_names": allowed_new_names} if allowed_new_names is not None else {}),
+            }
             proposed = await model_call(frozen_window) or {"action": "discard"}
             self._save_proposal(decision, proposed)
             if not isinstance(proposed, dict):
@@ -1147,6 +1272,20 @@ class EvolutionStore:
             elif action == "create":
                 if target is not None or resolved.candidates or proposed_name in catalog:
                     return finish("rejected", "Create requires a new skill")
+                if scoped_gate and source_plan is not None:
+                    frozen_plan = validation_gate.resolve_plan(
+                        proposed_name, splits=("validation",), window=source_plan
+                    )
+                    if frozen_plan.reason:
+                        return finish("deferred", frozen_plan.reason)
+                    development = validation_gate.resolve_plan(
+                        proposed_name, splits=("development",), window=manifest_window,
+                    )
+                    if development.cases:
+                        if development.reason:
+                            return finish("deferred", development.reason)
+                        development_plan = development
+                    self._bind_plan_metadata(decision, frozen_plan, validation_gate, development_plan)
                 name = proposed_name
                 target = self._null_baseline(name)
                 decision["skill_path"] = str(target.path)
@@ -1179,11 +1318,14 @@ class EvolutionStore:
                 if action == "create" and not getattr(validation_gate, "supports_null_baseline", False):
                     return finish("rejected", "Creation requires a baseline-capable validation gate")
 
-                scores = await self._run_gate(validation_gate, target, candidate, decision, run_context)
+                scores = await self._run_gate(
+                    validation_gate, target, candidate, decision, run_context,
+                    plan=frozen_plan, development_plan=development_plan,
+                )
                 result_refs = {"validation_report": scores}
                 if not scores.get("approved"):
                     reason_rej = scores.get("reason", "Validation gate rejected candidate")
-                    if scores.get("execution_failed"):
+                    if scores.get("execution_failed") or scores.get("deferred"):
                         return finish("deferred", reason_rej, **result_refs)
                     if action == "apply":
                         self._save_rejected_edit(name, {
@@ -1194,7 +1336,15 @@ class EvolutionStore:
                             "skill_version": target.version,
                         })
                     return finish("rejected", reason_rej, **result_refs)
-                result = self._commit(target, candidate, event_id, reason, "validated", decision=decision, report=scores)
+                result = self._commit(
+                    target, candidate, event_id, reason, "validated",
+                    decision=decision, report=scores, plan=frozen_plan, development_plan=development_plan,
+                    gate=validation_gate,
+                )
+                if result.get("status") == "updated":
+                    record_pub = getattr(validation_gate, "record_published", None)
+                    if callable(record_pub):
+                        record_pub(candidate, scores)
                 if action == "apply":
                     self._step_counts[name] = self._step_counts.get(name, 0) + 1
                 return {**result, **result_refs}
@@ -1208,6 +1358,20 @@ class EvolutionStore:
         except Exception as error:
             return finish("deferred", "Maintenance execution failed: " + type(error).__name__)
 
+    def _bind_plan_metadata(self, decision: dict, plan, gate, development_plan=None) -> None:
+        decision.update(
+            window_hash=plan.version,
+            ordered_case_ids=[case["id"] for case in plan.cases],
+            executor_version=EXECUTOR_VERSION,
+            scoring_version=SCORING_VERSION,
+            development_window_hash=development_plan.version if development_plan else None,
+            development_case_ids=[case["id"] for case in development_plan.cases] if development_plan else [],
+            metric_config={
+                "metric": getattr(gate, "gate_metric", self.gate_metric),
+                "mixed_weight": getattr(gate, "mixed_weight", 0.5),
+            },
+        )
+
     def _save_proposal(self, decision, proposal):
         text = json.dumps({**decision, "proposal": proposal}, ensure_ascii=False, sort_keys=True)
         path = self.root / "proposals" / (sha(str(decision["event_id"])) + "-" + decision["attempt_id"] + ".json")
@@ -1218,45 +1382,64 @@ class EvolutionStore:
             self.session.append("skill_proposal", dict(decision), checkpoint=True)
 
     @staticmethod
-    def _check_report(scores, baseline, candidate):
-        if (scores.get("approved") is not True or scores.get("execution_failed") or not scores.get("payload_attested")
-                or scores.get("baseline") != baseline.identity()
-                or scores.get("candidate_identity") != candidate.identity()
-                or not isinstance(scores.get("manifest_hash"), str) or len(scores["manifest_hash"]) != 64):
-            raise ValueError("Validation report does not match the frozen candidate")
-        old, new = scores.get("old", {}), scores.get("candidate", {})
-        cases = scores.get("per_case")
-        if not isinstance(cases, list) or not cases or has_hard_regression(cases):
-            raise ValueError("Validation report is missing comparable hard assertions or has a regression")
-        if (type(old.get("successes")) is not int or type(new.get("successes")) is not int
-                or new["successes"] <= old["successes"]
-                or type(old.get("hard_failures")) is not int or type(new.get("hard_failures")) is not int
-                or new["hard_failures"] > old["hard_failures"]
-                or type(old.get("score")) not in (float, int) or type(new.get("score")) not in (float, int)
-                or not new["score"] > old["score"]):
-            raise ValueError("Validation report does not demonstrate a gain without hard regression")
+    def _check_report(scores, baseline, candidate, decision, *, plan=None, development_plan=None, gate=None):
+        if plan is not None:
+            if gate is not None:
+                is_revoked = getattr(gate, "is_window_revoked", None)
+                windows = (window for window in (plan, development_plan) if window is not None)
+                if callable(is_revoked) and any(is_revoked(window.version) for window in windows):
+                    raise ValueError("Validation manifest or frozen window was revoked")
+            if (
+                decision.get("window_hash") != plan.version
+                or decision.get("development_window_hash") != (development_plan.version if development_plan else None)
+                or decision.get("executor_version") != EXECUTOR_VERSION
+                or decision.get("scoring_version") != SCORING_VERSION
+            ):
+                raise ValueError("Validation decision does not match frozen window metadata")
+        config = decision.get("metric_config", {})
+        verify_validation_report(
+            scores, baseline, candidate, plan=plan, development_plan=development_plan,
+            metric=config.get("metric"), mixed_weight=config.get("mixed_weight"),
+        )
 
-    async def _run_gate(self, gate, baseline, candidate, decision, run_context):
+    async def _run_gate(
+        self, gate, baseline, candidate, decision, run_context, *, plan=None, development_plan=None
+    ):
         try:
             evaluate = getattr(gate, "evaluate", None)
-            scores = await evaluate(baseline, candidate, context=run_context) if evaluate else await gate(baseline, candidate)
+            if evaluate:
+                kwargs = {"context": run_context}
+                sig = inspect.signature(evaluate)
+                has_varkw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+                if plan is not None and ("plan" in sig.parameters or has_varkw):
+                    kwargs["plan"] = plan
+                if development_plan is not None and ("development_plan" in sig.parameters or has_varkw):
+                    kwargs["development_plan"] = development_plan
+                scores = await evaluate(baseline, candidate, **kwargs)
+            else:
+                scores = await gate(baseline, candidate)
             if not isinstance(scores, dict):
                 raise ValueError("Invalid validation report")
         except asyncio.CancelledError:
             raise
         except BudgetExceeded:
-            scores = {"approved": False, "execution_failed": True, "reason": "validation_budget_exhausted"}
+            scores = {"approved": False, "execution_failed": True, "deferred": True,
+                      "reason": "validation_budget_exhausted"}
         except Exception as error:
-            scores = {"approved": False, "execution_failed": True,
+            scores = {"approved": False, "execution_failed": True, "deferred": True,
                       "reason": "Validation execution failed: " + type(error).__name__}
         scores = {
             "baseline": baseline.identity(), "candidate_identity": candidate.identity(),
-            "manifest_hash": getattr(gate, "manifest_hash", None),
+            "manifest_hash": plan.version if plan is not None else getattr(gate, "manifest_hash", None),
             **scores, "event_id": decision["event_id"], "attempt_id": decision["attempt_id"],
             "payload_attested": scores.get("baseline") == baseline.identity()
             and scores.get("candidate_identity") == candidate.identity()
             and bool(scores.get("manifest_hash")),
-                  "proposal_hash": decision["proposal_hash"]}
+            "proposal_hash": decision["proposal_hash"],
+        }
         report_path = self.root / "validation" / (decision["attempt_id"] + ".json")
         reject_symlinks(report_path)
         report_text = json.dumps(scores, ensure_ascii=False)
@@ -1264,4 +1447,7 @@ class EvolutionStore:
         decision.update(validation_report_ref=str(report_path), validation_report_hash=sha(report_text))
         if self.session is not None:
             self.session.append("skill_validation", dict(decision), checkpoint=True)
+        if scores.get("approved") is True:
+            self._check_report(scores, baseline, candidate, decision, plan=plan,
+                               development_plan=development_plan, gate=gate)
         return scores

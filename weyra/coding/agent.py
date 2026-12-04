@@ -32,6 +32,7 @@ from .memory_capture import MemoryCapture
 from .session_bridge import ContextSessionBridge, memory_reference
 from weyra.contracts import Message, ToolResult, ToolSpec, canonical, digest
 from weyra.skill_evolution import EvolutionStore
+from weyra.skill_replay import replay_audit_window
 from weyra.jobs import Jobs
 from weyra.memory import MemoryStore, memory_content_allowed
 from weyra.skills import SkillStore
@@ -193,6 +194,7 @@ class CodingAgent(AgentLoop):
             )
             self.tools.apply_patch_enabled = getattr(runtime, "apply_patch_enabled", False)
             install_builtin_tools(self.tools, self.jobs)
+            self.tools.private_paths.add((self.project / ".weyra" / "skill-evolution").resolve())
             if evolution_config.get('validation_manifest'):
                 self.tools.private_paths.add(Path(evolution_config['validation_manifest']).resolve())
             self.mcp = mcp.attach(self.tools) if mcp else MCPManager(self.tools)
@@ -206,7 +208,7 @@ class CodingAgent(AgentLoop):
             recovered = {'latest': {'goal': self.session.goal_state(), 'model_change': self.session.model_state()}, 'queues': self.session.input_queue_state()}
             self._queues = copy.deepcopy(recovered["queues"])
             self._background: set[asyncio.Task] = set()
-            self._pending_window = self.session.latest("pending_window")
+            self._pending_window = replay_audit_window(self.session.latest("pending_window") or {}) or None
             from weyra.goals import GoalService
             self.goals = GoalService(self.session, self.goal_policy)
             self.goal = self.goals.current()
@@ -919,7 +921,7 @@ class CodingAgent(AgentLoop):
             self._memory_capture.cancel()
         self.children.drain_results()
         recovered = {'latest': {'pending_window': self.session.latest('pending_window'), 'goal': self.session.goal_state()}, 'queues': self.session.input_queue_state()}
-        self._pending_window = recovered["latest"].get("pending_window")
+        self._pending_window = replay_audit_window(recovered["latest"].get("pending_window") or {}) or None
         from weyra.goals import GoalService
         self.goals = GoalService(self.session, self.goal_policy)
         self.goal = self.goals.current()

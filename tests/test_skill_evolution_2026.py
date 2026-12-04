@@ -1484,3 +1484,164 @@ def test_rollback_can_use_an_untouched_legacy_archive(tmp_path):
     result = EvolutionStore(skills).rollback("archive", "1.0.0", authorized=True)
     assert result["status"] == "updated" and result["version"] == "1.0.2"
     assert skills.load("archive").body == baseline.body
+
+
+def _scoped_case(case_id, skill_id, *, role="affected", split="validation", **extra):
+    return {
+        "id": case_id,
+        "skill_id": skill_id,
+        "role": role,
+        "split": split,
+        "prompt": case_id,
+        "files": {},
+        "expected_artifacts": {"out.txt": "correct"},
+        **extra,
+    }
+
+
+def test_scoped_gate_freezes_only_target_validation_cases(tmp_path):
+    runtime = _offline_runtime()
+    cases = [
+        _scoped_case("writing", "writer"),
+        _scoped_case("code", "coding"),
+        _scoped_case("development", "writer", split="development"),
+    ]
+    gate = SkillValidationGate(runtime, Budget(), {"cases": cases})
+    first = gate.resolve_plan("writer")
+    second = gate.resolve_plan("coding")
+    first.cases[0]["prompt"] = "mutated"
+    assert first.cases == [cases[0]]
+    assert second.cases == [cases[1]]
+    assert first.version != second.version
+    assert not gate.resolve_plan("unknown").cases
+    asyncio.run(runtime.close())
+
+
+def test_scoped_maintenance_defers_before_proposing_for_missing_cases(tmp_path):
+    _write_skill(tmp_path, "writer", description="Writing", body="Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    old = store.skills.load("writer")
+    runtime = _offline_runtime()
+    gate = SkillValidationGate(runtime, Budget(), {"cases": [_scoped_case("coding", "coding")]})
+
+    async def propose(_):
+        pytest.fail("The optimizer must not run without matching validation")
+
+    async def run():
+        try:
+            result = await store.maintain(
+                {"skill_id": old.name}, propose, validation_gate=gate, permission_mode="acceptEdits"
+            )
+            assert (result["status"], result["reason"]) == ("deferred", "no_matching_validation_cases")
+            assert store.skills.load(old.name) == old
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("old_passed", "candidate_passed", "valid_attribution", "expected_reason"),
+    [
+        ((True, False), (False, True), True, "hard_failure_regression"),
+        ((True, True), (True, True), False, "insufficient_attributed_evidence"),
+        ((False, False), (True, True), True, "approved"),
+    ],
+)
+def test_scoped_gate_requires_real_gain_without_any_case_regression(
+    tmp_path, monkeypatch, old_passed, candidate_passed, valid_attribution, expected_reason
+):
+    _write_skill(tmp_path, "writer", description="Writing", body="Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    old = store.skills.load("writer")
+    candidate = store.apply(
+        old.name, [{"op": "append", "content": "Candidate."}],
+        base_hash=old.content_hash, permission_mode="acceptEdits", _prepare_only=True,
+    )
+    runtime = _offline_runtime()
+    gate = SkillValidationGate(runtime, Budget(), {"cases": [
+        _scoped_case("first", "writer"), _scoped_case("second", "writer"),
+        _scoped_case("unrelated", "other"),
+    ]})
+
+    async def execute(snapshot, case, context=None):
+        assert case["id"] != "unrelated"
+        index = int(case["id"] == "second")
+        passed = (old_passed if snapshot == old else candidate_passed)[index]
+        return {
+            "passed": passed, "hard_checks": [], "hard_failures": 0,
+            "final": "", "artifacts": {}, "attribution_valid": valid_attribution or snapshot != old,
+        }
+
+    async def run():
+        monkeypatch.setattr(gate, "_execute_case", execute)
+        try:
+            result = await gate.evaluate(old, candidate)
+            assert result["reason"] == expected_reason
+            assert result["approved"] is (expected_reason == "approved")
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+
+
+def test_scoped_migration_and_deterministic_oracle_require_real_assertions():
+    from weyra.skill_judge import _manifest_cases
+
+    case = _scoped_case("placeholder", "writer", expected_artifacts={}, deterministic_only=True,
+                        hard_constraints={"required_output_paths": ["out.txt"]})
+    with pytest.raises(ValueError, match="placeholder.*business"):
+        _manifest_cases({"cases": [case]}, require_scoped=True)
+
+    legacy = {key: value for key, value in case.items() if key not in {"skill_id", "role", "split"}}
+    with pytest.raises(ValueError, match="placeholder.*skill_id"):
+        _manifest_cases({"cases": [legacy]}, require_scoped=True)
+
+
+@pytest.mark.parametrize("tamper", ["omit", "role", "window", "totals"])
+def test_publication_rechecks_frozen_window_rows(tmp_path, monkeypatch, tamper):
+    _write_skill(tmp_path, "writer", description="Writing", body="Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    old = store.skills.load("writer")
+    runtime = _offline_runtime()
+    gate = SkillValidationGate(runtime, Budget(), {"cases": [
+        _scoped_case("first", "writer"), _scoped_case("second", "writer"),
+    ]})
+    original_evaluate = gate.evaluate
+
+    async def execute(snapshot, case, context=None):
+        return {
+            "passed": snapshot != old, "hard_checks": [], "hard_failures": 0,
+            "final": "", "artifacts": {}, "attribution_valid": True,
+        }
+
+    async def evaluate(*args, **kwargs):
+        report = await original_evaluate(*args, **kwargs)
+        assert report["approved"]
+        if tamper == "omit":
+            report["per_case"].pop()
+        elif tamper == "role":
+            report["per_case"][0]["role"] = "protected"
+        elif tamper == "window":
+            report["manifest_hash"] = "a" * 64
+        else:
+            report["candidate"]["successes"] = 99
+        return report
+
+    async def propose(_):
+        return {"action": "apply", "name": "writer",
+                "edits": [{"op": "append", "content": "Candidate."}]}
+
+    async def run():
+        monkeypatch.setattr(gate, "_execute_case", execute)
+        monkeypatch.setattr(gate, "evaluate", evaluate)
+        try:
+            result = await store.maintain(
+                {"skill_id": old.name}, propose, validation_gate=gate, permission_mode="acceptEdits"
+            )
+            assert result["status"] == "conflict"
+            assert store.skills.load(old.name) == old
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())

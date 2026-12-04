@@ -143,10 +143,14 @@ class CodingLifecycle:
         projected = self.session.project()
 
         # 1. 用户显式 /<skill-name> 直调注入 (DeepSeek Harness `tool-skill` gesture pattern)
-        for invoked_name in extract_user_invoked_skills(prompt):
-            skill = catalog.get(invoked_name)
-            if skill is None or not getattr(skill, "user_invocable", True):
-                continue
+        invoked = [
+            skill for name in extract_user_invoked_skills(prompt)
+            if (skill := catalog.get(name)) is not None and skill.user_invocable
+        ]
+        validation_skill = catalog.get(getattr(self, "_validation_skill", None))
+        if validation_skill is not None and validation_skill not in invoked:
+            invoked.insert(0, validation_skill)
+        for skill in invoked:
             rendered = render_skill_content(skill)
             if not any(
                 m.source == "skill_invocation"
@@ -403,6 +407,15 @@ class CodingLifecycle:
         )
         self.context.services["agent"] = self
         self.context.services["on_request_checkpoint"] = self._ack_inputs
+        if self.enable_evolution:
+            from weyra.skill_replay import ReplayCapture
+            capture = ReplayCapture(
+                self.context.id, self.session.project(), system_instructions=self._system_override or "",
+            )
+            resources = self.session.latest("resource_context") or {}
+            rules = resources.get("sources", {}).get("project_rules")
+            capture.require_context(rules is not None and rules != digest(""))
+            self.context.services["replay_capture"] = capture
         self.context.budget_scope = getattr(self, "_delegation_task_id", None) or self.context.id
         if self.context.budget_scope not in self.budget._scopes:
             self.budget.set_scope_limit(self.context.budget_scope, self.task_token_limit)
@@ -424,12 +437,19 @@ class CodingLifecycle:
                 raise PermissionError(agent_start_hook.reason or "Agent start blocked")
             if agent_start_hook and agent_start_hook.updated_system_prompt is not None:
                 ctx.services["run_system"] = agent_start_hook.updated_system_prompt
+                if (capture := ctx.services.get("replay_capture")) is not None:
+                    capture.require_context(True)
             if queued_input:
                 self._consume(queued_input["kind"])
             else:
                 self.session.add_message(Message("user", prompt))
             self.session.append("environment", self._environment_snapshot(), True)
             await self._knowledge(prompt, ctx)
+            if (capture := ctx.services.get("replay_capture")) is not None:
+                capture.require_context(any(
+                    message.source in {"memory", "child", "branch_summary", "compaction"}
+                    for message in self.session.project()
+                ))
             final_text = await run_agent_loop(self._loop_host(), ctx)
             state = getattr(ctx, "turn_state", "completed")
             return final_text
@@ -440,6 +460,10 @@ class CodingLifecycle:
             state = "failed"
             raise
         finally:
+            self._last_turn_id = ctx.id
+            capture = ctx.services.get("replay_capture")
+            if capture is not None:
+                self._last_replay_snapshot = capture.snapshot()
             self.session.append("turn_end", {
                 "turn_id": ctx.id, "state": state,
                 "used_skills": [skill.identity() for skill in ctx.services.get("loaded_skills", {}).values()],
@@ -518,9 +542,12 @@ class CodingLifecycle:
                 Returns:
                     tuple[str, dict]: 最终回答与捕获的交互视窗字典。
                 """
+                from weyra.skill_replay import REPLAY_TOOLS
                 from weyra.skills import extract_user_invoked_skills
 
                 prior = {record["id"] for record in self.session.chain()}
+                self._last_replay_snapshot = None
+                self._last_turn_id = None
                 result = await self._run_turn(text, queued_input=queued)
                 used = []
                 used_snapshots = []
@@ -568,6 +595,16 @@ class CodingLifecycle:
                         if structured["name"] not in used:
                             used.append(structured["name"])
                 window = {"user": text, "assistant": result}
+                if self._last_replay_snapshot is not None:
+                    snap = dict(self._last_replay_snapshot)
+                    for tname in tool_calls:
+                        if tname not in REPLAY_TOOLS and snap.get("complete"):
+                            snap["complete"] = False
+                            snap["reason"] = snap.get("reason") or ("unsupported_tool:" + tname)
+                            break
+                    window["replay"] = snap
+                    if self._last_turn_id:
+                        window["turn_id"] = self._last_turn_id
                 if (
                     self.enable_evolution
                     or tool_calls
@@ -601,7 +638,9 @@ class CodingLifecycle:
                     str: 轮次回答。
                 """
                 answer, self._pending_window = await run_feedback_turn(text, queued)
-                self.session.append("pending_window", self._pending_window, True)
+                from weyra.skill_replay import replay_audit_window
+
+                self.session.append("pending_window", replay_audit_window(self._pending_window), True)
                 return answer
 
             async def prepare_follow_up(item):
@@ -799,6 +838,11 @@ class CodingLifecycle:
         Args:
             result: 工具执行返回的标准结果对象。
         """
+        if (
+            self.context is not None
+            and (capture := self.context.services.get("replay_capture")) is not None
+        ):
+            capture.tool(result.name)
         if (result.name in {"agent", "wait_agents", "skill", "interrupt_agent"}
                 and isinstance(result.structured, dict)
                 and result.structured.get("state") in {"completed", "failed", "cancelled"}):
