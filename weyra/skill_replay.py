@@ -9,11 +9,16 @@ commit `4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f`).
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import sys
 
 from weyra.frontmatter import atomic, file_lock, reject_symlinks
 
@@ -21,6 +26,9 @@ MAX_FILE_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 128 * 1024
 MAX_FILES = 8
 MAX_CONTEXT_CHARS = 8000
+MAX_PENDING_DRAFTS_PER_SKILL = 10
+MAX_PENDING_DRAFTS_PROJECT = 100
+VALID_DRAFT_STATUSES = frozenset({"pending", "approved", "rejected", "archived"})
 
 # Directory-wide search/listing or shell/MCP tools cannot be faithfully replayed
 # from first-access file preimages alone; retain experience records without auto-replay.
@@ -295,14 +303,92 @@ class ReplayDraftStore:
         reject_symlinks(path)
         return path
 
-    def save(self, draft: dict) -> tuple[Path, bool]:
-        """Persist a draft idempotently; returns (path, created_new)."""
+    def _pending_counts_unlocked(self, skill_id: str) -> tuple[int, int]:
+        skill_pending = 0
+        project_pending = 0
+        for path in sorted(self.root.glob("*.json")):
+            reject_symlinks(path)
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (item.get("review") or {}).get("status") == "pending":
+                project_pending += 1
+                if item.get("skill_id") == skill_id:
+                    skill_pending += 1
+        return skill_pending, project_pending
+
+    def save_or_reuse(
+        self, draft: dict, *, prepared_candidate: dict | None = None,
+        before_attach: Callable[[dict], None] | None = None,
+    ) -> tuple[Path, bool, dict]:
+        """Persist a pending draft or reuse an identical pending draft, enforcing active limits."""
         path = self._path(str(draft["id"]))
+        skill_id = str(draft.get("skill_id", ""))
+        input_fp = str(draft.get("input_fingerprint", ""))
+        feedback_summary = str(draft.get("feedback_summary", ""))
+
+        def persist(destination: Path, record: dict) -> None:
+            if prepared_candidate is not None:
+                record["prepared_candidate"] = dict(prepared_candidate)
+                if before_attach is not None:
+                    before_attach(record)
+            atomic(destination, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True))
+
         with file_lock(self.root / ".drafts.lock"):
+            # Reuse an existing PENDING draft with identical (skill_id, input_fingerprint, feedback_summary).
+            # Historical APPROVED drafts NEVER auto-authorize new feedback.
+            for existing_path in sorted(self.root.glob("*.json")):
+                reject_symlinks(existing_path)
+                try:
+                    existing = json.loads(existing_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if (
+                    (existing.get("review") or {}).get("status") == "pending"
+                    and existing.get("skill_id") == skill_id
+                    and existing.get("input_fingerprint") == input_fp
+                    and existing.get("feedback_summary") == feedback_summary
+                ):
+                    # Reuse the existing pending draft and its prepared candidate intact so
+                    # source_turn_id, event_id, and candidate_bytes_hash never drift apart.
+                    if prepared_candidate is not None and not existing.get("prepared_candidate"):
+                        if prepared_candidate.get("source_turn_id") != existing.get("source_turn_id"):
+                            continue
+                        persist(existing_path, existing)
+                    return existing_path, False, existing
             if path.exists():
-                return path, False
+                return path, False, json.loads(path.read_text(encoding="utf-8"))
+            skill_pending, project_pending = self._pending_counts_unlocked(skill_id)
+            if skill_pending >= MAX_PENDING_DRAFTS_PER_SKILL:
+                raise ValueError(
+                    f"Active pending draft limit exceeded for {skill_id}: "
+                    f"{skill_pending}/{MAX_PENDING_DRAFTS_PER_SKILL}"
+                )
+            if project_pending >= MAX_PENDING_DRAFTS_PROJECT:
+                raise ValueError(
+                    f"Project active pending draft limit exceeded: "
+                    f"{project_pending}/{MAX_PENDING_DRAFTS_PROJECT}"
+                )
+            record = dict(draft)
+            persist(path, record)
+            return path, True, record
+
+    def save(self, draft: dict) -> tuple[Path, bool]:
+        """Persist a draft idempotently while enforcing pending draft caps."""
+        path, created, _ = self.save_or_reuse(draft)
+        return path, created
+
+    def set_status(self, draft_id: str, status: str) -> dict:
+        """Transition a draft to archived or rejected so it exits active pending counts."""
+        if status not in {"archived", "rejected"}:
+            raise ValueError("Draft status transition must be archived or rejected")
+        path = self._path(draft_id)
+        with file_lock(self.root / ".drafts.lock"):
+            draft = json.loads(path.read_text(encoding="utf-8"))
+            draft["review"] = {**(draft.get("review") or {}), "status": status}
             atomic(path, json.dumps(draft, ensure_ascii=False, indent=2, sort_keys=True))
-            return path, True
+            return draft
 
     def get(self, draft_id: str) -> dict:
         path = self._path(draft_id)
@@ -323,6 +409,13 @@ class ReplayDraftStore:
             items.append(draft)
         return items
 
+    @contextmanager
+    def approval_lock(self, manifest_path: Path | None):
+        """Serialize replay review and manifest changes with skill publication."""
+        manifest_lock = file_lock(manifest_path.parent / ".manifest.lock") if manifest_path else nullcontext()
+        with file_lock(self.root / ".drafts.lock"), manifest_lock:
+            yield
+
     def approve(
         self,
         draft_id: str,
@@ -337,7 +430,11 @@ class ReplayDraftStore:
         deterministic_only: bool | None = None,
     ) -> dict:
         """Approve a replay draft with explicit verified assertions and register it idempotently."""
-        from weyra.skill_judge import _manifest_case_key, _manifest_cases
+        from weyra.skill_judge import (
+            MAX_DEV_CASES_PER_SKILL,
+            _manifest_case_key,
+            _manifest_cases,
+        )
 
         if split != "development":
             raise ValueError("Approved replay draft split must be development")
@@ -346,7 +443,7 @@ class ReplayDraftStore:
         mpath = Path(manifest_path)
         reject_symlinks(mpath)
         draft_path = self._path(draft_id)
-        with file_lock(self.root / ".drafts.lock"), file_lock(mpath.parent / ".manifest.lock"):
+        with self.approval_lock(mpath):
             draft = json.loads(draft_path.read_text(encoding="utf-8"))
             if not draft.get("replayable"):
                 raise ValueError(
@@ -361,6 +458,19 @@ class ReplayDraftStore:
                 case.setdefault("hard_constraints", {})["expected_semantic_artifacts"] = dict(
                     expected_semantic_artifacts
                 )
+            artifact_paths = list(case.get("expected_artifacts", ())) + list(
+                (case.get("hard_constraints") or {}).get("expected_semantic_artifacts", ())
+            )
+            if artifact_paths:
+                hc = case.setdefault("hard_constraints", {})
+                for key in ("required_output_paths", "allowed_output_paths"):
+                    existing_paths = list(hc.get(key) or ())
+                    for path_str in artifact_paths:
+                        if path_str not in existing_paths:
+                            existing_paths.append(path_str)
+                    hc[key] = existing_paths
+                if not rubric and not criteria:
+                    case["output_mode"] = "files"
             if rubric is not None:
                 case["rubric"] = rubric
             if criteria is not None:
@@ -387,14 +497,28 @@ class ReplayDraftStore:
             cases = manifest[case_key]
             registered = next((
                 existing for existing in cases
-                if existing.get("id") == case["id"] or (
-                    existing.get("skill_id") == case["skill_id"]
-                    and existing.get("split") == case["split"]
-                    and existing.get("input_fingerprint") == case.get("input_fingerprint")
-                    and case.get("input_fingerprint")
+                if existing.get("archived") is not True
+                and (
+                    existing.get("id") == case["id"] or (
+                        existing.get("skill_id") == case["skill_id"]
+                        and existing.get("split") == case["split"]
+                        and existing.get("input_fingerprint") == case.get("input_fingerprint")
+                        and case.get("input_fingerprint")
+                    )
                 )
             ), None)
             if registered is None:
+                active_dev = sum(
+                    1 for existing in cases
+                    if existing.get("archived") is not True
+                    and existing.get("skill_id") == case["skill_id"]
+                    and existing.get("split") == "development"
+                )
+                if active_dev >= MAX_DEV_CASES_PER_SKILL:
+                    raise ValueError(
+                        f"Active development case limit exceeded for {case['skill_id']}: "
+                        f"{active_dev}/{MAX_DEV_CASES_PER_SKILL}; archive outdated cases first"
+                    )
                 cases.append(case)
                 _manifest_cases(manifest, require_scoped=True)
                 atomic(mpath, json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -409,7 +533,198 @@ class ReplayDraftStore:
                 "status": "approved",
                 "registered_split": split,
                 "registered_role": role,
+                "approved_case_id": case["id"],
+                "approved_case_hash": _hash(case),
             }
             draft["case"] = case
             atomic(draft_path, json.dumps(draft, ensure_ascii=False, indent=2, sort_keys=True))
             return {"status": "duplicate" if registered is not None else "registered", "case": case, "draft": draft}
+
+
+def archive_manifest_case(manifest_path: Path | str, case_id: str) -> dict:
+    """Mark a manifest case as archived so it exits active window selection and capacity counts."""
+    from weyra.skill_judge import _manifest_case_key, _manifest_cases
+
+    mpath = Path(manifest_path)
+    reject_symlinks(mpath)
+    with file_lock(mpath.parent / ".manifest.lock"):
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        case_key = _manifest_case_key(manifest)
+        _manifest_cases(manifest, require_scoped=True)
+        target = next((item for item in manifest[case_key] if item.get("id") == case_id), None)
+        if target is None:
+            raise KeyError(f"Validation case not found: {case_id}")
+        target["archived"] = True
+        _manifest_cases(manifest, require_scoped=True)
+        atomic(mpath, json.dumps(manifest, ensure_ascii=False, indent=2))
+        return target
+
+
+def _resolve_manifest_path(project: Path, manifest_arg: Path | None) -> Path:
+    if manifest_arg is not None:
+        mpath = manifest_arg if manifest_arg.is_absolute() else (project / manifest_arg)
+    else:
+        from weyra.config import load_config
+        cfg = load_config(project)
+        configured = cfg.skill_evolution.get("validation_manifest")
+        if not isinstance(configured, str) or not configured:
+            raise ValueError("A validation_manifest path is required (pass --manifest or configure weyra.toml)")
+        mpath = Path(configured) if Path(configured).is_absolute() else (project / configured)
+    reject_symlinks(mpath)
+    resolved = mpath.resolve()
+    if not resolved.is_relative_to(project.resolve()):
+        raise ValueError("Validation manifest must be inside the project")
+    return resolved
+
+
+def build_resume_context(
+    project: Path,
+    session,
+    permission_mode: str,
+    draft_id: str,
+    *,
+    token_limit: int = 20000,
+):
+    """Create a resume Budget and RunContext whose shared scope caps main and skill_judge calls."""
+    from weyra.runtime_state import Budget, RunContext
+
+    budget = Budget(maintenance_limit=token_limit)
+    budget.attach(session)
+    ctx = RunContext(project, session, budget, permission_mode)
+    ctx.budget_scope = "skill-maintenance-resume-" + draft_id
+    budget.set_scope_limit(
+        ctx.budget_scope,
+        budget.maintenance_limit if budget.maintenance_limit is not None else token_limit,
+    )
+    return budget, ctx
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Host CLI for listing, approving, archiving, and resuming replay drafts (zero optimizer calls)."""
+    parser = argparse.ArgumentParser(prog="python -m weyra.skill_replay", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="List replay drafts and active pending counts")
+    p_list.add_argument("--project", type=Path, default=Path.cwd())
+    p_list.add_argument("--skill")
+    p_list.add_argument("--status", choices=sorted(VALID_DRAFT_STATUSES))
+
+    p_approve = sub.add_parser("approve", help="Approve a replay draft with explicit verified assertions (0 model calls)")
+    p_approve.add_argument("--project", type=Path, default=Path.cwd())
+    p_approve.add_argument("--draft-id", required=True)
+    p_approve.add_argument("--manifest", type=Path)
+    p_approve.add_argument("--role", default="affected", choices=("affected", "protected"))
+    p_approve.add_argument("--expected-artifacts-json")
+    p_approve.add_argument("--expected-semantic-json")
+    p_approve.add_argument("--rubric")
+    p_approve.add_argument("--criteria", nargs="+")
+    p_approve.add_argument("--deterministic-only", action="store_true", default=None)
+
+    p_resume = sub.add_parser("resume", help="Resume validation & publication of an approved draft (0 optimizer calls)")
+    p_resume.add_argument("--project", type=Path, default=Path.cwd())
+    p_resume.add_argument("--draft-id", required=True)
+    p_resume.add_argument("--manifest", type=Path)
+    p_resume.add_argument("--permission-mode", default="acceptEdits")
+
+    p_arch_draft = sub.add_parser("archive-draft", help="Archive a draft so it exits active pending counts")
+    p_arch_draft.add_argument("--project", type=Path, default=Path.cwd())
+    p_arch_draft.add_argument("--draft-id", required=True)
+
+    p_rej_draft = sub.add_parser("reject-draft", help="Reject a draft so it exits active pending counts")
+    p_rej_draft.add_argument("--project", type=Path, default=Path.cwd())
+    p_rej_draft.add_argument("--draft-id", required=True)
+
+    p_arch_case = sub.add_parser("archive-case", help="Archive an active manifest case to free window capacity")
+    p_arch_case.add_argument("--project", type=Path, default=Path.cwd())
+    p_arch_case.add_argument("--manifest", type=Path)
+    p_arch_case.add_argument("--case-id", required=True)
+
+    args = parser.parse_args(argv)
+    project = args.project.resolve()
+    drafts = ReplayDraftStore(project / ".weyra" / "skill-evolution" / "replay-drafts")
+
+    try:
+        if args.command == "list":
+            items = drafts.list(skill_id=args.skill, status=args.status)
+            pending_total = len(drafts.list(status="pending"))
+            print(json.dumps({
+                "drafts": items,
+                "pending_project_count": pending_total,
+                "pending_project_limit": MAX_PENDING_DRAFTS_PROJECT,
+                "pending_skill_limit": MAX_PENDING_DRAFTS_PER_SKILL,
+            }, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "approve":
+            mpath = _resolve_manifest_path(project, args.manifest)
+            expected = json.loads(args.expected_artifacts_json) if args.expected_artifacts_json else None
+            semantic = json.loads(args.expected_semantic_json) if args.expected_semantic_json else None
+            out = drafts.approve(
+                args.draft_id,
+                mpath,
+                split="development",
+                role=args.role,
+                expected_artifacts=expected,
+                expected_semantic_artifacts=semantic,
+                rubric=args.rubric,
+                criteria=args.criteria,
+                deterministic_only=args.deterministic_only,
+            )
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "archive-draft":
+            out = drafts.set_status(args.draft_id, "archived")
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "reject-draft":
+            out = drafts.set_status(args.draft_id, "rejected")
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "archive-case":
+            mpath = _resolve_manifest_path(project, args.manifest)
+            out = archive_manifest_case(mpath, args.case_id)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "resume":
+            from weyra.config import load_config
+            from weyra.session import SessionStore
+            from weyra.skill_evolution import EvolutionStore
+            from weyra.skill_judge import SkillValidationGate
+            from weyra.skills import SkillStore
+
+            cfg = load_config(project)
+            mpath = _resolve_manifest_path(project, args.manifest)
+
+            async def resume():
+                runtime = cfg.build_runtime()
+                try:
+                    session = SessionStore(project=project)
+                    try:
+                        budget, ctx = build_resume_context(project, session, args.permission_mode, args.draft_id)
+                        try:
+                            gate = SkillValidationGate(
+                                runtime, budget, mpath, session=session,
+                                gate_metric=cfg.skill_evolution.get("gate_metric", "hard"),
+                            )
+                            store = EvolutionStore(SkillStore(project), session=session)
+                            return await store.resume_draft(
+                                args.draft_id, gate, permission_mode=args.permission_mode, run_context=ctx,
+                            )
+                        finally:
+                            await ctx.close()
+                    finally:
+                        session.close()
+                finally:
+                    await runtime.close()
+
+            res = asyncio.run(resume())
+            res.pop("validation_report", None)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("status") == "updated" else 1
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(json.dumps({"status": "error", "error": str(error)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

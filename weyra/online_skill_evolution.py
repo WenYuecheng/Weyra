@@ -125,6 +125,7 @@ class OnlineSkillEvolution:
                     resolution=resolution,
                     validation_gate=self.evolution_validation_gate,
                     run_context=ctx,
+                    session_feedback=True,
                 )
                 report = result.pop("validation_report", None)
                 if report is not None:

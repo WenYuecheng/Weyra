@@ -64,6 +64,35 @@ def _response(text="", calls=()):
     return ModelResponse(text, tool_calls=tuple(calls), usage=Usage(12, 4))
 
 
+class _DemoWritingProvider(ScriptedProvider):
+    """Deterministic offline provider for the writing evolution demo.
+
+    Reads the natively injected `<skill_content>` (`source="skill_invocation"`)
+    to reflect whether `OLD_RULE` or `NEW_RULE` is active in the task sandbox.
+    """
+
+    async def stream(self, request, context):
+        if not self.responses:
+            skill_text = "\n".join(
+                m.content for m in request.messages if m.source == "skill_invocation"
+            )
+            user_text = "\n".join(
+                m.content for m in request.messages
+                if m.role == "user" and m.source == "user"
+            )
+            if "更正" in user_text:
+                reply = "已记录写作边界修订建议，等待维护者审批回放用例后验证发布。"
+            elif "汇报" in user_text:
+                reply = "结论：项目可交付。依据如下。"
+            elif NEW_RULE in skill_text:
+                reply = "雨夜的渡口灯火摇曳，陌生旅人推开木门，故事从冲突展开。"
+            else:
+                reply = "结论：这是一段关于雨夜渡口旅人的故事。"
+            self.responses.append(_response(reply))
+        async for event in super().stream(request, context):
+            yield event
+
+
 def _offline_runtime(scenario):
     """根据演示场景构建离线预设脚本运行时 (Offline Mock ModelRuntime)。"""
     if scenario == "analysis":
@@ -85,12 +114,6 @@ def _offline_runtime(scenario):
                 _response("已结合 README.md 和子任务结果完成入口分析。"),
             ]
         )
-    create = {
-        "action": "create",
-        "name": "report-writing",
-        "description": "正式汇报写作规则",
-        "body": OLD_RULE,
-    }
     patch = {
         "action": "apply",
         "name": "report-writing",
@@ -98,44 +121,68 @@ def _offline_runtime(scenario):
         "edits": [{"op": "replace", "target": OLD_RULE, "content": NEW_RULE}],
         "when_to_use": "正式汇报；不适用于故事创作",
     }
-    return scripted_runtime(
-        [
-            _response("结论：项目可交付。依据如下。"),
-            _response("已记录你对正式汇报的持续要求。"),
-            _response("故事从人物和冲突展开。"),
-        ],
-        maintenance=[
-            _response(json.dumps(create, ensure_ascii=False)),
-            _response(json.dumps(patch, ensure_ascii=False)),
-        ],
-    )
+    registry = ProviderRegistry()
+    registry.register("offline", _DemoWritingProvider())
+    registry.register("maintenance", ScriptedProvider([_response(json.dumps(patch, ensure_ascii=False))]))
+    routes = {
+        "main": ModelInfo("offline", "scripted", 200000, 1024),
+        "evolution": ModelInfo("maintenance", "scripted", 200000, 1024),
+    }
+    runtime = ModelRuntime(registry, routes)
+    runtime.context_policy = dict(OFFLINE_POLICY)
+    return runtime
 
 
 class _DemoJudge(ScriptedProvider):
-    """用于离线演示场景确定性成对判分的脚本化仲裁器 (Scripted Demo Judge)。
+    """用于离线演示场景确定性逐项布尔与成对判分的脚本化仲裁器 (Scripted Demo Judge)。
 
     【架构定位】
-    在无需消耗 API Token 的离线 Demo 中，提供符合 SkillJudge 契约的确定性双盲成对评判结果，
-    仅用于功能闭环演示，不作模型能力质量背书。
+    在无需消耗 API Token 的离线 Demo 中，提供符合 SkillJudge 逐项布尔协议与次序对调盲评契约的
+    确定性评判结果，仅用于功能闭环演示，不作模型能力质量背书。
     """
+
+    @staticmethod
+    def _eval_criteria(final_text: str, criteria: list[str]) -> list[dict]:
+        results = []
+        for cid in criteria:
+            if cid == "starts_with_conclusion":
+                ok = final_text.startswith("结论：")
+            else:
+                ok = bool(final_text.strip()) and not final_text.startswith("结论：")
+            results.append({
+                "criterion_id": cid,
+                "passed": ok,
+                "evidence": [final_text[:80]] if ok else [],
+                "failures": [] if ok else [f"Failed {cid}"],
+            })
+        return results
 
     async def stream(self, request, context):
         """流式解析次序对调成对盲评请求并返回确定性裁决 (Stream Scripted Judgments)。"""
         payload = json.loads(request.messages[0].content)
-        a_bad = str(payload["A"].get("final", "")).startswith("结论：")
-        b_bad = str(payload["B"].get("final", "")).startswith("结论：")
-        if a_bad and not b_bad:
-            winner = "B"
-        elif b_bad and not a_bad:
-            winner = "A"
+        criteria = list((payload.get("task") or {}).get("criteria") or ())
+        a_final = str(payload["A"].get("final", ""))
+        b_final = str(payload["B"].get("final", ""))
+        if criteria:
+            a_results = self._eval_criteria(a_final, criteria)
+            b_results = self._eval_criteria(b_final, criteria)
+            a_ok = all(item["passed"] for item in a_results)
+            b_ok = all(item["passed"] for item in b_results)
+            winner = "B" if (not a_ok and b_ok) else "A" if (a_ok and not b_ok) else "tie"
+            judgment = {
+                "winner": winner,
+                "rationale": f"A_ok={a_ok}, B_ok={b_ok}",
+                "A": {"results": a_results},
+                "B": {"results": b_results},
+            }
         else:
-            winner = "tie"
-        judgment = {
-            "winner": winner,
-            "rationale": (
-                f"A={payload['A'].get('final', '')!r}, B={payload['B'].get('final', '')!r}"
-            ),
-        }
+            a_bad = a_final.startswith("结论：")
+            b_bad = b_final.startswith("结论：")
+            winner = "B" if (a_bad and not b_bad) else "A" if (b_bad and not a_bad) else "tie"
+            judgment = {
+                "winner": winner,
+                "rationale": f"A={a_final!r}, B={b_final!r}",
+            }
         self.responses.append(_response(json.dumps(judgment, ensure_ascii=False)))
         async for event in super().stream(request, context):
             yield event
@@ -200,30 +247,61 @@ async def run_demo(
     )
     runtime = _offline_runtime(scenario) if offline else runtime
     demo_gate = None
+    manifest_path = None
     if scenario == "writing" and offline:
-        # 测试夹具使用预先存在的技能，门禁模式不支持冷启动无中生有创建技能
+        from .core.state import Budget
         from .skills import SkillStore
         from .skill_evolution import EvolutionStore
-        seed = EvolutionStore(SkillStore(fixture))
-        seed_proposal = json.loads(runtime.registry.get("maintenance").responses[0].content)
-        seed.create(seed_proposal["name"], seed_proposal["body"], description=seed_proposal["description"],
-                    permission_mode="acceptEdits")
-        # 同时重放捕获的用户修正反馈与独立的宿主测试任务；各个分支均通过生产工具加载已安装技能
-        for _case in range(2):
-            for answer in ("结论：这是一段故事。", "小舟推开门，故事从冲突展开。"):
-                runtime.registry.get("offline").responses.extend([
-                    _response(calls=[ToolCall("load-skill", "skill", {"name": seed_proposal["name"]})]),
-                    _response(answer),
-                ])
+        from .skill_judge import SkillValidationGate
+
+        if budget is None:
+            budget = Budget()
+        seed = EvolutionStore(SkillStore(fixture, skill_dirs=[]))
+        seed.create(
+            "report-writing",
+            OLD_RULE,
+            description="正式汇报写作规则",
+            permission_mode="acceptEdits",
+        )
+        manifest_path = fixture / ".weyra" / "validation" / "writing-cases.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "scoped": True,
+                    "cases": [
+                        {
+                            "id": "independent-formal-report",
+                            "skill_id": "report-writing",
+                            "role": "protected",
+                            "split": "validation",
+                            "prompt": "撰写一段项目交付的正式汇报开头。",
+                            "files": {},
+                            "output_mode": "text",
+                            "rubric": "正式汇报必须先给结论。",
+                            "criteria": ["starts_with_conclusion"],
+                        },
+                        {
+                            "id": "independent-story-opening",
+                            "skill_id": "report-writing",
+                            "role": "affected",
+                            "split": "validation",
+                            "prompt": "写一个雪夜驿站来客的故事开头，直接进入场景。",
+                            "files": {},
+                            "output_mode": "text",
+                            "rubric": "从场景与冲突展开，不使用正式汇报的结论前言。",
+                            "criteria": ["direct_story_opening", "no_report_preamble"],
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         runtime.registry.register("demo_judge", _DemoJudge())
         runtime.routes["skill_judge"] = ModelInfo("demo_judge", "gpt-5.6-luna", 200000, 1024)
-        from .skill_judge import SkillValidationGate
-        demo_gate = SkillValidationGate(runtime, None, {"cases": [{
-            "id": "independent-story-opening",
-            "prompt": "写一个陌生旅人在雨夜抵达渡口的故事开头，直接进入场景。",
-            "files": {}, "output_mode": "text",
-            "rubric": "从场景与冲突展开，不使用正式汇报的结论前言。",
-        }]})
+        demo_gate = SkillValidationGate(runtime, budget, manifest_path)
     agent = None
     calls_before = budget.calls if budget is not None else 0
     tokens_before = budget.total_tokens if budget is not None else 0
@@ -255,43 +333,83 @@ async def run_demo(
                 "actual_tool_results": results,
             }
         else:
-            await agent.run_once("以后所有写作都先给结论，这是我的长期写作偏好。")
-            await agent.run_once("以后所有写作继续遵守结论先行的长期要求。")
-            if agent._background:
-                await asyncio.gather(*list(agent._background))
-            # 维护模型自主决定技能唯一标识；演化演示遵循已发布的真实标识而非死板预设夹具名称
-            created = [
-                agent.skills.load(name)
-                for name in agent.skills.capture_catalog()
-                if any(
-                    agent.skills.load(name).path.is_relative_to(directory)
-                    for directory in (fixture / ".weyra" / "skills", fixture / "skills")
+            if offline and manifest_path is not None:
+                original = agent.skills.load("report-writing")
+                skill_name = original.name
+                # Turn 1 (clean replayable turn): invoke /report-writing on a story prompt.
+                await agent.run_once("/report-writing 写一个陌生旅人在雨夜抵达渡口的故事开头。")
+                # Turn 2 (user correction): background stages candidate & pending replay draft (0 validation calls).
+                await agent.run_once(
+                    f"更正 {skill_name} 中的长期写作偏好：结论先行今后仅适用于正式汇报；故事创作按叙事需要展开，"
+                    "不套用结论先行。以后持续遵守这一适用边界。"
                 )
-            ]
-            original = created[0] if created else None
-            skill_name = original.name if original else "report-writing"
-            await agent.run_once(
-                f"更正 {skill_name} 中的长期写作偏好：结论先行今后仅适用于正式汇报；故事创作按叙事需要展开，"
-                "不套用结论先行。以后持续遵守这一适用边界。"
-            )
-            if agent._background:
-                await asyncio.gather(*list(agent._background))
-            catalog = agent.skills.capture_catalog()
-            updated = agent.skills.load(skill_name) if skill_name in catalog else None
-            restored = (
-                await agent.rollback_skill(skill_name, original.version)
-                if updated and original
-                else {}
-            )
-            report = {
-                "skill_name": skill_name if updated else None,
-                "updated_version": updated.version if updated else None,
-                "updated_body": updated.body if updated else None,
-                "rollback_version": restored.get("version"),
-                "evolution_events": [
-                    r["data"] for r in agent.session.records if r["kind"] == "evolution_result"
-                ],
-            }
+                if agent._background:
+                    await asyncio.gather(*list(agent._background))
+                pending_drafts = agent.evolution.drafts.list(skill_id=skill_name, status="pending")
+                draft_id = pending_drafts[0]["id"] if pending_drafts else None
+                resume_result = {}
+                if draft_id is not None:
+                    agent.evolution.drafts.approve(
+                        draft_id,
+                        manifest_path,
+                        split="development",
+                        role="affected",
+                        rubric="故事开头直接进入场景与冲突，不使用正式汇报的结论前言。",
+                        criteria=["direct_story_opening", "no_report_preamble"],
+                    )
+                    resume_result = await agent.evolution.resume_draft(
+                        draft_id, demo_gate, permission_mode="acceptEdits"
+                    )
+                updated = agent.skills.load(skill_name)
+                restored = await agent.rollback_skill(skill_name, original.version)
+                report = {
+                    "skill_name": skill_name,
+                    "replay_draft_id": draft_id,
+                    "resume_status": resume_result.get("status"),
+                    "updated_version": updated.version,
+                    "updated_body": updated.body,
+                    "rollback_version": restored.get("version"),
+                    "evolution_events": [
+                        r["data"] for r in agent.session.records if r["kind"] == "evolution_result"
+                    ],
+                }
+            else:
+                await agent.run_once("以后所有写作都先给结论，这是我的长期写作偏好。")
+                await agent.run_once("以后所有写作继续遵守结论先行的长期要求。")
+                if agent._background:
+                    await asyncio.gather(*list(agent._background))
+                created = [
+                    agent.skills.load(name)
+                    for name in agent.skills.capture_catalog()
+                    if any(
+                        agent.skills.load(name).path.is_relative_to(directory)
+                        for directory in (fixture / ".weyra" / "skills", fixture / "skills")
+                    )
+                ]
+                original = created[0] if created else None
+                skill_name = original.name if original else "report-writing"
+                await agent.run_once(
+                    f"更正 {skill_name} 中的长期写作偏好：结论先行今后仅适用于正式汇报；故事创作按叙事需要展开，"
+                    "不套用结论先行。以后持续遵守这一适用边界。"
+                )
+                if agent._background:
+                    await asyncio.gather(*list(agent._background))
+                catalog = agent.skills.capture_catalog()
+                updated = agent.skills.load(skill_name) if skill_name in catalog else None
+                restored = (
+                    await agent.rollback_skill(skill_name, original.version)
+                    if updated and original
+                    else {}
+                )
+                report = {
+                    "skill_name": skill_name if updated else None,
+                    "updated_version": updated.version if updated else None,
+                    "updated_body": updated.body if updated else None,
+                    "rollback_version": restored.get("version"),
+                    "evolution_events": [
+                        r["data"] for r in agent.session.records if r["kind"] == "evolution_result"
+                    ],
+                }
         report.update(
             scenario=scenario,
             mode="offline" if offline else "live",

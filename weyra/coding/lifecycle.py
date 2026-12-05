@@ -526,7 +526,11 @@ class CodingLifecycle:
                 and self.permission_mode in {"acceptEdits", "bypassPermissions"}
             ):
                 self._schedule_evolution(
-                    {**copy.deepcopy(self._pending_window), "feedback": prompt}
+                    {
+                        **copy.deepcopy(self._pending_window),
+                        "feedback": prompt,
+                        "feedback_source": "session_followup",
+                    }
                 )
 
             async def run_feedback_turn(text, queued):
@@ -662,7 +666,11 @@ class CodingLifecycle:
                     and self.permission_mode in {"acceptEdits", "bypassPermissions"}
                 ):
                     self._schedule_evolution(
-                        {**copy.deepcopy(self._pending_window), "feedback": text}
+                        {
+                            **copy.deepcopy(self._pending_window),
+                            "feedback": text,
+                            "feedback_source": "session_followup",
+                        }
                     )
                 return text
 

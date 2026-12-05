@@ -45,6 +45,8 @@ SCORING_VERSION = "scoped-compliance-v4"
 MAX_JUDGE_RESPONSE_CHARS = 8192
 MAX_JUDGE_CRITERIA = 8
 MAX_CRITERION_TEXT = 200
+MAX_DEV_CASES_PER_SKILL = 2
+MAX_VAL_CASES_PER_SKILL = 4
 MAX_CACHE_ENTRIES = 64
 MAX_CACHE_BYTES = 2_000_000
 _ALLOWED_TOOLS = frozenset({"read_file", "write_file", "list_files", "skill", "edit_file", "grep_search"})
@@ -387,12 +389,18 @@ class SkillValidationGate:
         self.judge = SkillJudge(self.runtime, budget, session, private=True) if needs_judge else None
         self._best_by_skill: dict[tuple, tuple[str, float, int]] = {}
         self._step_by_skill: dict[tuple, int] = {}
+        self._issued_windows: dict[tuple[str, str, tuple[str, ...]], str] = {}
 
     def _read_manifest(self) -> dict:
         if self._manifest_path is not None:
             reject_symlinks(self._manifest_path)
             return json.loads(self._manifest_path.read_text(encoding="utf-8"))
         return copy.deepcopy(self.manifest)
+
+    @property
+    def manifest_path(self) -> Path | None:
+        """Return the project manifest path when the gate reads it from disk."""
+        return self._manifest_path
 
     @property
     def is_scoped(self) -> bool:
@@ -457,6 +465,8 @@ class SkillValidationGate:
             raise ValueError("Frozen source window digest mismatch")
         selected = []
         for case in cases:
+            if case.get("archived") is True:
+                continue
             if case["split"] not in split_tuple:
                 continue
             if skill_name is not None and case["skill_id"] != skill_name:
@@ -473,27 +483,89 @@ class SkillValidationGate:
             reason = "no_matching_validation_cases"
         elif "validation" in split_tuple:
             if skill_name is None:
+                counts_by_skill: dict[str, int] = {}
+                for case in selected:
+                    if case["split"] == "validation":
+                        counts_by_skill[case["skill_id"]] = counts_by_skill.get(case["skill_id"], 0) + 1
                 valid_skills = {
                     case["skill_id"]
                     for case in selected
-                    if case["role"] == "affected" and case["split"] == "validation"
+                    if case["role"] == "affected"
+                    and case["split"] == "validation"
+                    and counts_by_skill.get(case["skill_id"], 0) <= MAX_VAL_CASES_PER_SKILL
                 }
+                had_affected = any(
+                    case["role"] == "affected" and case["split"] == "validation" for case in selected
+                )
                 selected = [case for case in selected if case["skill_id"] in valid_skills]
                 if not selected:
+                    reason = (
+                        "validation_window_limit_exceeded"
+                        if had_affected
+                        else "no_affected_validation_cases"
+                    )
+            else:
+                val_cases = [case for case in selected if case["split"] == "validation"]
+                if len(val_cases) > MAX_VAL_CASES_PER_SKILL:
+                    # Keep all selected cases (including all protected cases) and defer loudly.
+                    reason = f"validation_window_limit_exceeded:{len(val_cases)}/{MAX_VAL_CASES_PER_SKILL}"
+                elif not any(case["role"] == "affected" for case in val_cases):
                     reason = "no_affected_validation_cases"
-            elif not any(
-                case["role"] == "affected" and case["split"] == "validation" for case in selected
-            ):
-                reason = "no_affected_validation_cases"
+        if not reason and "development" in split_tuple and skill_name is not None:
+            dev_cases = [case for case in selected if case["split"] == "development"]
+            if len(dev_cases) > MAX_DEV_CASES_PER_SKILL:
+                reason = f"development_window_limit_exceeded:{len(dev_cases)}/{MAX_DEV_CASES_PER_SKILL}"
         if not reason and any(not _is_deterministic_case(case) for case in selected):
             if self.judge is None:
                 try:
                     self.judge = SkillJudge(self.runtime, self.budget, self.session, private=True)
                 except (ValueError, TypeError):
                     reason = "missing_skill_judge_route"
-        return ReplayWindow(
+        result = ReplayWindow(
             _digest(selected), json.dumps(selected, ensure_ascii=False, sort_keys=True), reason
         )
+        if not reason:
+            self._issued_windows[(result.version, skill_name or "", split_tuple)] = window.version
+        return result
+
+    def verify_window_origin(
+        self,
+        skill_name: str,
+        plan: ReplayWindow,
+        development_plan: ReplayWindow | None = None,
+        *,
+        require_live_match: bool = False,
+    ) -> None:
+        """Verify frozen windows were issued by this gate and (optionally) still match its manifest."""
+        if (plan.version, skill_name, ("validation",)) not in self._issued_windows:
+            raise ValueError("Validation window was not issued by this gate")
+        if plan.version != _digest(plan.cases):
+            raise ValueError("Frozen validation window digest mismatch")
+        if development_plan is not None:
+            if (development_plan.version, skill_name, ("development",)) not in self._issued_windows:
+                raise ValueError("Development window was not issued by this gate")
+            if development_plan.version != _digest(development_plan.cases):
+                raise ValueError("Frozen development window digest mismatch")
+        if require_live_match:
+            live_window = self.freeze_manifest()
+            if live_window.reason:
+                raise ValueError(live_window.reason)
+            live_val = self.resolve_plan(skill_name, splits=("validation",), window=live_window)
+            if live_val.reason or plan.version != live_val.version or plan.payload != live_val.payload:
+                raise ValueError("Validation window does not match the gate manifest")
+            live_dev = self.resolve_plan(skill_name, splits=("development",), window=live_window)
+            expected_dev = live_dev if live_dev.cases else None
+            if expected_dev is None and development_plan is not None:
+                raise ValueError("Development window does not match the gate manifest")
+            if expected_dev is not None:
+                if expected_dev.reason:
+                    raise ValueError(expected_dev.reason)
+                if (
+                    development_plan is None
+                    or development_plan.version != expected_dev.version
+                    or development_plan.payload != expected_dev.payload
+                ):
+                    raise ValueError("Development window does not match the gate manifest")
 
     def record_published(self, candidate, report: dict) -> None:
         """Advance historical best score ONLY after publication commits atomically."""
@@ -707,6 +779,7 @@ class SkillValidationGate:
         *,
         plan: ReplayWindow | None = None,
         development_plan: ReplayWindow | None = None,
+        required_repair_case_ids: Sequence[str] = (),
     ) -> dict:
         """在隔离沙箱执行留出验证集，结合基线缓存与 `SkillOpt` `evaluate_gate` 做出准入裁决。"""
         for snapshot in (old, candidate):
@@ -765,7 +838,9 @@ class SkillValidationGate:
                 dev_per_case.append(row)
             dev_reject = (
                 "validation_execution_error" if execution_failed else
-                dev_judge_defer or development_rejection(dev_per_case)
+                dev_judge_defer or development_rejection(
+                    dev_per_case, required_repair_case_ids=required_repair_case_ids
+                )
             )
             if dev_reject:
                 _save_cache(path, entries)
@@ -775,7 +850,7 @@ class SkillValidationGate:
                     "manifest_hash": manifest_hash,
                     "executor_version": EXECUTOR_VERSION,
                     "scoring_version": SCORING_VERSION,
-                    "deferred": execution_failed or dev_reject in _DEFERRED_REASONS,
+                    "deferred": execution_failed or _is_deferred_reason(dev_reject),
                     "baseline": old.identity(),
                     "candidate_identity": candidate.identity(),
                     "gate_action": "reject",
@@ -862,7 +937,7 @@ class SkillValidationGate:
             "manifest_hash": manifest_hash,
             "executor_version": EXECUTOR_VERSION,
             "scoring_version": SCORING_VERSION,
-            "deferred": execution_failed or reason in _DEFERRED_REASONS,
+            "deferred": execution_failed or _is_deferred_reason(reason),
             "baseline": old.identity(),
             "candidate_identity": candidate.identity(),
             "gate_action": gate_res.action if approved else "reject",
@@ -1099,7 +1174,26 @@ _DEFERRED_REASONS = frozenset({
     "invalid_validation_manifest",
     "validation_execution_error",
     "validation_budget_exhausted",
+    "current_replay_not_approved",
+    "current_replay_baseline_already_passed",
+    "approval_not_finalized",
+    "pending_draft_limit_exceeded",
+    "approved_case_drifted",
+    "validation_window_drifted",
+    "scoring_config_drifted",
+    "baseline_drifted",
+    "validation_window_limit_exceeded",
+    "development_window_limit_exceeded",
 })
+
+
+def _is_deferred_reason(reason: str) -> bool:
+    if not reason:
+        return False
+    return reason in _DEFERRED_REASONS or reason.startswith((
+        "validation_window_limit_exceeded:",
+        "development_window_limit_exceeded:",
+    ))
 
 
 def _task_fingerprint(case: dict) -> str:
@@ -1122,7 +1216,9 @@ def has_hard_regression(per_case: list[dict]) -> bool:
     )
 
 
-def development_rejection(rows: list[dict]) -> str:
+def development_rejection(
+    rows: list[dict], *, required_repair_case_ids: Sequence[str] = ()
+) -> str:
     """Apply the same development preflight rules during evaluation and publication."""
     if any(
         row[arm].get("attribution_valid") is not True
@@ -1137,6 +1233,16 @@ def development_rejection(rows: list[dict]) -> str:
         return "invalid_protection_baseline"
     if any(not row["candidate"]["passed"] for row in rows):
         return "development_replay_failed"
+    if required_repair_case_ids:
+        by_id = {row["id"]: row for row in rows}
+        for case_id in required_repair_case_ids:
+            row = by_id.get(case_id)
+            if row is None:
+                return "missing_required_replay_case"
+            if row["old"]["passed"]:
+                return "current_replay_baseline_already_passed"
+            if not row["candidate"]["passed"]:
+                return "development_replay_failed"
     return ""
 
 
@@ -1300,6 +1406,8 @@ def verify_validation_report(
     *,
     plan: ReplayWindow | None = None,
     development_plan: ReplayWindow | None = None,
+    required_repair_case_ids: Sequence[str] = (),
+    require_plan: bool = False,
     metric: GateMetric | None = None,
     mixed_weight: float | None = None,
 ) -> None:
@@ -1308,6 +1416,8 @@ def verify_validation_report(
     Recomputes per-case compliance, totals, regression checks, and SkillOpt `evaluate_gate`
     without re-running models or task sandboxes.
     """
+    if require_plan and plan is None:
+        raise ValueError("Validated publication requires a frozen skill-level validation window")
     if (
         not isinstance(scores, dict)
         or scores.get("approved") is not True
@@ -1378,13 +1488,17 @@ def verify_validation_report(
         ):
             raise ValueError("Validation report does not match frozen metric configuration")
         dev_rows = scores.get("development_per_case")
+        if required_repair_case_ids and development_plan is None:
+            raise ValueError("Validation report is missing required development replay window")
         if development_plan is not None:
             if scores.get("development_window_hash") != development_plan.version:
                 raise ValueError("Validation report does not match the frozen development window")
             _verify_window_rows(
                 dev_rows, development_plan, baseline, candidate, split="development", metric=effective_metric,
             )
-            rejection = development_rejection(dev_rows)
+            rejection = development_rejection(
+                dev_rows, required_repair_case_ids=required_repair_case_ids
+            )
             if rejection:
                 raise ValueError(f"Validation report fails development window rule: {rejection}")
         elif dev_rows is not None or scores.get("development_window_hash") is not None:
@@ -1670,6 +1784,8 @@ def _manifest_cases(manifest: dict, *, require_scoped: bool = False) -> list[dic
                 )
         if "deterministic_only" in case and type(case["deterministic_only"]) is not bool:
             raise ValueError("deterministic_only must be a boolean")
+        if "archived" in case and type(case["archived"]) is not bool:
+            raise ValueError("archived must be a boolean")
         effective = {"rubric": manifest.get("rubric", ""), **case}
         if (
             case.get("deterministic_only") is True

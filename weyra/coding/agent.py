@@ -132,13 +132,17 @@ class CodingAgent(AgentLoop):
         """
         if type(memory_nudge_interval) is not int or memory_nudge_interval < 0:
             raise ValueError("memory_nudge_interval must be a nonnegative integer")
-        if evolution_validation_gate is not None and not callable(evolution_validation_gate):
-            raise TypeError("evolution_validation_gate must be an async callable")
+        if evolution_validation_gate is not None:
+            from weyra.skill_judge import SkillValidationGate
+            if not isinstance(evolution_validation_gate, SkillValidationGate):
+                raise TypeError("evolution_validation_gate must be a scoped SkillValidationGate")
+            if not evolution_validation_gate.is_scoped:
+                raise ValueError("evolution_validation_gate must be a scoped SkillValidationGate")
         evolution_config = getattr(runtime, "skill_evolution", {})
         if enable_evolution is None:
             enable_evolution = evolution_config.get("enabled", False)
         if enable_evolution and evolution_validation_gate is None and not evolution_config.get("validation_manifest"):
-            raise ValueError("Enabled evolution requires validation_manifest or an evidence-bearing validation callback")
+            raise ValueError("Enabled evolution requires validation_manifest or a scoped SkillValidationGate")
         from weyra.core.harness import AgentHarness
         self.harness = AgentHarness()
         self.hooks = self.harness.hooks

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -44,8 +45,19 @@ import uuid
 from .frontmatter import atomic, file_lock, parse_markdown, rank, reject_symlinks, sha, tokens
 from .memory import memory_content_allowed
 from .runtime_state import BudgetExceeded
-from .skill_judge import EXECUTOR_VERSION, SCORING_VERSION, _task_fingerprint, verify_validation_report
-from .skill_replay import ReplayDraftStore, build_replay_draft, replay_audit_window
+from .skill_judge import (
+    EXECUTOR_VERSION,
+    SCORING_VERSION,
+    SkillValidationGate,
+    _task_fingerprint,
+    verify_validation_report,
+)
+from .skill_replay import (
+    ReplayDraftStore,
+    _hash as _replay_hash,
+    build_replay_draft,
+    replay_audit_window,
+)
 from .skilldiff_vendor.items import split_document, split_items
 from .skilldiff_vendor.skilldiff import BODY_TYPES, mark_new_items
 from .skillopt_vendor.memory import apply_edits_detailed
@@ -541,6 +553,13 @@ class EvolutionStore:
                     "judge_response_invalid",
                     "no_matching_validation_cases",
                     "no_affected_validation_cases",
+                    "current_replay_not_approved",
+                    "current_replay_baseline_already_passed",
+                    "pending_draft_limit_exceeded",
+                    "approved_case_drifted",
+                    "validation_window_drifted",
+                    "scoring_config_drifted",
+                    "baseline_drifted",
                 } else "validation_result"
             else:
                 outcome_reason = self._decision_excerpt(event.get("reason"), 100)
@@ -780,26 +799,38 @@ class EvolutionStore:
                     "skill_path": str(target.path)}
         reason = "skilldiff_focus_annotation"
         try:
+            if not isinstance(gate, SkillValidationGate) or not gate.is_scoped:
+                outcome = {
+                    **decision,
+                    "status": "rejected",
+                    "reason": "Validated annotation requires a scoped SkillValidationGate",
+                }
+                self._record(target.name, outcome)
+                return outcome
             if self.skills.load(target.name).identity() != target.identity():
                 raise ValueError("Pinned skill changed")
             frozen_plan = plan
-            if (
-                frozen_plan is None
-                and gate is not None
-                and getattr(gate, "is_scoped", False)
-                and callable(getattr(gate, "resolve_plan", None))
-            ):
+            if frozen_plan is None:
+                if development_plan is not None:
+                    raise ValueError("Development window requires a matching validation window")
                 window = gate.freeze_manifest()
                 frozen_plan = gate.resolve_plan(target.name, window=window)
                 development = gate.resolve_plan(target.name, splits=("development",), window=window)
                 development_plan = development if development.cases else None
-            if frozen_plan is not None:
-                self._bind_plan_metadata(decision, frozen_plan, gate, development_plan)
-                blocked = frozen_plan.reason or (development_plan.reason if development_plan else "")
-                if blocked:
-                    outcome = {**decision, "status": "deferred", "reason": blocked}
-                    self._record(target.name, outcome)
-                    return outcome
+            else:
+                gate.verify_window_origin(
+                    target.name, frozen_plan, development_plan, require_live_match=True
+                )
+            self._bind_plan_metadata(decision, frozen_plan, gate, development_plan)
+            blocked = frozen_plan.reason or (development_plan.reason if development_plan else "")
+            if blocked:
+                outcome = {**decision, "status": "deferred", "reason": blocked}
+                self._record(target.name, outcome)
+                return outcome
+            if development_plan is not None and self._has_unfinalized_approval(development_plan):
+                outcome = {**decision, "status": "deferred", "reason": "approval_not_finalized"}
+                self._record(target.name, outcome)
+                return outcome
             candidate = self._annotation_candidate(target, coverage)
             if candidate is None:
                 return {"status": "unchanged", "event_id": event_id, "content_hash": target.content_hash}
@@ -914,12 +945,18 @@ class EvolutionStore:
 
     def _commit(
         self, baseline, candidate, event_id, reason, validation, *,
-        decision=None, report=None, plan=None, development_plan=None, gate=None,
+        decision=None, report=None, plan=None, development_plan=None,
+        required_repair_case_ids: Sequence[str] = (), gate=None,
     ):
         """Commit the already prepared and, for automated edits, evaluated bytes."""
         name, path = candidate.name, candidate.path
         new = baseline.metadata.get("__null_baseline__") is True
-        with self._lock, file_lock(self.root / ".publish.lock"):
+        approval_lock = (
+            self.drafts.approval_lock(gate.manifest_path)
+            if isinstance(gate, SkillValidationGate) and (report is not None or validation == "validated")
+            else nullcontext()
+        )
+        with self._lock, file_lock(self.root / ".publish.lock"), approval_lock:
             history = self._history_for(sha(str(path) + "\0" + name), reconcile=True)
             reject_symlinks(path)
             live = self.skills.capture_catalog().get(name)
@@ -942,17 +979,27 @@ class EvolutionStore:
                 raise ValueError("Candidate bytes do not match their digest")
             if candidate.path != baseline.path or candidate.resources != baseline.resources:
                 raise ValueError("Candidate identity or resources changed")
-            if report is not None:
-                self._check_report(report, baseline, candidate, decision, plan=plan,
-                                   development_plan=development_plan, gate=gate)
-                if (report.get("event_id") != event_id or decision is None
+            if report is not None or validation == "validated":
+                if report is None:
+                    raise ValueError("Validated publication requires an evaluation report")
+                if plan is None or not isinstance(gate, SkillValidationGate) or not gate.is_scoped:
+                    raise ValueError("Validated publication requires a frozen skill-level validation window")
+                if decision is None:
+                    raise ValueError("Validated publication requires a recorded decision")
+                self._check_report(
+                    report, baseline, candidate, decision,
+                    plan=plan, development_plan=development_plan,
+                    required_repair_case_ids=required_repair_case_ids, gate=gate,
+                )
+                self._reverify_live_replay_approval(
+                    name, decision, gate, development_plan, required_repair_case_ids,
+                )
+                if (report.get("event_id") != event_id
                         or report.get("proposal_hash") != decision.get("proposal_hash")
-                        or (plan is not None and decision.get("window_hash") != plan.version)
+                        or decision.get("window_hash") != plan.version
                         or report != self._decision_artifact(decision, "validation_report_ref", "validation")
                         or not self._decision_artifact(decision, "proposal_ref", "proposals")):
                     raise ValueError("Validation report belongs to a different proposal")
-            elif validation == "validated":
-                raise ValueError("Validated publication requires an evaluation report")
             if not new:
                 self._check_focus(live, candidate)
             for relative in candidate.resources:
@@ -1085,9 +1132,9 @@ class EvolutionStore:
     async def maintain(
         self, window, model_call, permission_mode: str = "default", authorized: bool = False,
         event_id=None, evidence=None, target_snapshot=None, validation_gate=None,
-        resolution=None, run_context=None,
+        resolution=None, run_context=None, *, session_feedback: bool = False,
     ):
-        """Freeze a maintenance decision, evaluate the candidate and audit its terminal outcome."""
+        """Freeze a maintenance decision, evaluate or stage the candidate, and audit its outcome."""
         event_id = event_id or uuid.uuid4().hex
         attempt_id = uuid.uuid4().hex
         frozen_window = replay_audit_window(json.loads(json.dumps(window, ensure_ascii=False)))
@@ -1107,6 +1154,13 @@ class EvolutionStore:
 
         if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
             return finish("rejected", "Permission required")
+        if validation_gate is not None and (
+            not isinstance(validation_gate, SkillValidationGate) or not validation_gate.is_scoped
+        ):
+            return finish(
+                "rejected",
+                "Automated maintenance requires a scoped SkillValidationGate",
+            )
 
         try:
             catalog = self.skills.capture_catalog()
@@ -1168,17 +1222,6 @@ class EvolutionStore:
                 if (catalog.get(name) is None or catalog[name].identity() != target.identity()
                         or (resolved.source in {"explicit_id", "used_ids"} and resolved.target != target)):
                     return finish("conflict", "Pinned skill changed")
-                if "replay" in frozen_evidence and frozen_evidence.get("feedback"):
-                    try:
-                        draft = build_replay_draft(
-                            self.skills.root, frozen_evidence, skill_id=target.name
-                        )
-                        self.drafts.save(draft)
-                        decision["replay_draft_id"] = draft["id"]
-                    except (OSError, ValueError, TypeError) as error:
-                        self.auxiliary_errors.append(
-                            "Unable to save replay draft: " + type(error).__name__
-                        )
                 with self._lock, file_lock(self.root / ".publish.lock"):
                     if target.focus_items and not any(
                         event.get("status") in {"focus_baseline", "updated"} and "protected_focus" in event
@@ -1190,11 +1233,13 @@ class EvolutionStore:
             frozen_plan = None
             source_plan = None
             development_plan = None
+            manifest_window = None
             allowed_new_names: list[str] | None = None
-            scoped_gate = (
-                validation_gate is not None
-                and getattr(validation_gate, "is_scoped", False)
-                and callable(getattr(validation_gate, "resolve_plan", None))
+            scoped_gate = validation_gate is not None
+            requires_replay_approval = bool(
+                session_feedback
+                or frozen_evidence.get("feedback_source") == "session_followup"
+                or ("replay" in frozen_evidence and frozen_evidence.get("feedback"))
             )
             exclude_turn_id = frozen_evidence.get("turn_id")
             if not exclude_turn_id and isinstance(frozen_evidence.get("replay"), dict):
@@ -1210,8 +1255,7 @@ class EvolutionStore:
                     }
                 exclude_fp = _task_fingerprint({"prompt": frozen_evidence["user"], "files": replay_files})
             if scoped_gate:
-                freeze_manifest = getattr(validation_gate, "freeze_manifest", None)
-                manifest_window = freeze_manifest() if callable(freeze_manifest) else None
+                manifest_window = validation_gate.freeze_manifest()
                 if target is not None:
                     frozen_plan = validation_gate.resolve_plan(
                         target.name,
@@ -1228,6 +1272,8 @@ class EvolutionStore:
                     if dev_candidate.cases:
                         if dev_candidate.reason:
                             return finish("deferred", dev_candidate.reason)
+                        if self._has_unfinalized_approval(dev_candidate):
+                            return finish("deferred", "approval_not_finalized")
                         development_plan = dev_candidate
                     self._bind_plan_metadata(decision, frozen_plan, validation_gate, development_plan)
                 else:
@@ -1247,6 +1293,7 @@ class EvolutionStore:
                     })
                     if source_plan.reason or not allowed_new_names:
                         return finish("deferred", source_plan.reason or "no_matching_validation_cases")
+            decision["edit_budget"] = edit_budget
             frozen_window["_maintenance"] = {
                 "target": target,
                 "edit_budget": edit_budget,
@@ -1284,6 +1331,8 @@ class EvolutionStore:
                     if development.cases:
                         if development.reason:
                             return finish("deferred", development.reason)
+                        if self._has_unfinalized_approval(development):
+                            return finish("deferred", "approval_not_finalized")
                         development_plan = development
                     self._bind_plan_metadata(decision, frozen_plan, validation_gate, development_plan)
                 name = proposed_name
@@ -1314,9 +1363,77 @@ class EvolutionStore:
                     if candidate.focus_items:
                         return finish("rejected", "Only explicit expert annotation can add FOCUS clauses")
                 if validation_gate is None:
-                    return finish("deferred", "Automated maintenance requires a validation gate")
-                if action == "create" and not getattr(validation_gate, "supports_null_baseline", False):
-                    return finish("rejected", "Creation requires a baseline-capable validation gate")
+                    return finish("deferred", "Automated maintenance requires a scoped SkillValidationGate")
+
+                if requires_replay_approval:
+                    draft = build_replay_draft(self.skills.root, frozen_evidence, skill_id=name)
+                    if not draft.get("replayable"):
+                        return finish("deferred", draft.get("reason") or "replay_not_replayable")
+                    staged_path = self._stage_candidate(event_id, attempt_id, candidate)
+                    prepared_meta = {
+                        "event_id": event_id,
+                        "attempt_id": attempt_id,
+                        "action": action,
+                        "name": name,
+                        "reason": reason,
+                        "edit_budget": edit_budget,
+                        "proposal_ref": decision["proposal_ref"],
+                        "proposal_hash": decision["proposal_hash"],
+                        "candidate_path": str(staged_path),
+                        "candidate_bytes_hash": candidate.content_hash,
+                        "baseline_identity": target.identity(),
+                        "candidate_identity": candidate.identity(),
+                        "is_create": action == "create",
+                        "source_turn_id": draft["source_turn_id"],
+                        "input_fingerprint": draft["input_fingerprint"],
+                        "exclude_turn_id": exclude_turn_id,
+                        "exclude_task_fingerprint": exclude_fp,
+                        "window_hash": decision["window_hash"],
+                        "ordered_case_ids": list(decision.get("ordered_case_ids", ())),
+                        "metric_config": dict(decision.get("metric_config", {})),
+                        "executor_version": EXECUTOR_VERSION,
+                        "scoring_version": SCORING_VERSION,
+                    }
+                    staged_event = None
+
+                    def record_staging(record):
+                        nonlocal staged_event
+                        staged_event = {
+                            **decision,
+                            "name": name,
+                            "status": "deferred",
+                            "reason": "current_replay_not_approved",
+                            "replay_draft_id": record["id"],
+                            "candidate_hash": candidate.content_hash,
+                            "reused_existing_draft": False,
+                        }
+                        self._record(name, staged_event)
+
+                    try:
+                        _, _, saved_draft = self.drafts.save_or_reuse(
+                            draft, prepared_candidate=prepared_meta, before_attach=record_staging,
+                        )
+                    except ValueError as err:
+                        staged_path.unlink(missing_ok=True)
+                        if staged_event is not None:
+                            raise
+                        return finish("deferred", "pending_draft_limit_exceeded", detail=str(err))
+                    except (OSError, RuntimeError):
+                        staged_path.unlink(missing_ok=True)
+                        raise
+                    if staged_event is not None:
+                        return staged_event
+                    staged_path.unlink(missing_ok=True)
+                    effective_prepared = saved_draft.get("prepared_candidate")
+                    if (saved_draft.get("review") or {}).get("status") != "pending" or not effective_prepared:
+                        return finish("deferred", "replay_draft_not_pending", replay_draft_id=saved_draft["id"])
+                    return finish(
+                        "deferred",
+                        "current_replay_not_approved",
+                        replay_draft_id=saved_draft["id"],
+                        candidate_hash=effective_prepared.get("candidate_bytes_hash", candidate.content_hash),
+                        reused_existing_draft=True,
+                    )
 
                 scores = await self._run_gate(
                     validation_gate, target, candidate, decision, run_context,
@@ -1358,6 +1475,412 @@ class EvolutionStore:
         except Exception as error:
             return finish("deferred", "Maintenance execution failed: " + type(error).__name__)
 
+    def _stage_candidate(self, event_id: str, attempt_id: str, candidate: SkillSnapshot) -> Path:
+        path = self.root / "candidates" / (sha(str(event_id)) + "-" + attempt_id + ".md")
+        reject_symlinks(path)
+        atomic(path, candidate.raw)
+        return path
+
+    def _load_staged_candidate(self, baseline: SkillSnapshot, prepared: dict) -> SkillSnapshot:
+        path = Path(str(prepared.get("candidate_path", "")))
+        if path.parent != self.root / "candidates" or path.suffix != ".md":
+            raise ValueError("Prepared candidate path is outside candidate store")
+        reject_symlinks(path)
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != prepared.get("candidate_bytes_hash"):
+            raise ValueError("Prepared candidate bytes do not match recorded digest")
+        normalized = _snapshot_text(raw)
+        metadata, body = parse_markdown(normalized)
+        candidate = replace(
+            baseline,
+            version=str(metadata.get("version", baseline.version)),
+            description=str(metadata.get("description", baseline.description)),
+            when_to_use=str(metadata.get("when_to_use", baseline.when_to_use)),
+            body=body,
+            metadata=MappingProxyType(metadata),
+            raw=raw,
+            content_hash=digest,
+            focus_items=extract_focus_items(normalized),
+        )
+        if candidate.identity() != prepared.get("candidate_identity"):
+            raise ValueError("Prepared candidate identity does not match recorded metadata")
+        return candidate
+
+    async def resume_draft(
+        self,
+        draft_id: str,
+        validation_gate,
+        *,
+        permission_mode: str = "default",
+        authorized: bool = False,
+        run_context=None,
+    ) -> dict:
+        """Resume validation & publication of an approved replay draft with zero optimizer calls."""
+        attempt_id = uuid.uuid4().hex
+        if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
+            return {"status": "rejected", "reason": "Permission required", "replay_draft_id": draft_id}
+        if not isinstance(validation_gate, SkillValidationGate) or not validation_gate.is_scoped:
+            return {
+                "status": "rejected",
+                "reason": "Resuming a draft requires a scoped SkillValidationGate",
+                "replay_draft_id": draft_id,
+            }
+        try:
+            draft = self.drafts.get(draft_id)
+        except (OSError, ValueError) as error:
+            return {"status": "rejected", "reason": f"Draft unavailable: {error}", "replay_draft_id": draft_id}
+        prepared = draft.get("prepared_candidate")
+        if not isinstance(prepared, dict):
+            return {
+                "status": "deferred",
+                "reason": "missing_prepared_candidate",
+                "replay_draft_id": draft_id,
+            }
+        name = str(prepared.get("name") or draft.get("skill_id") or "_maintenance")
+        event_id = str(prepared.get("event_id") or "")
+        action = str(prepared.get("action") or "apply")
+        reason = str(prepared.get("reason") or "")
+        decision = {
+            "event_id": event_id,
+            "attempt_id": attempt_id,
+            "replay_draft_id": draft_id,
+            "proposal_ref": prepared.get("proposal_ref"),
+            "proposal_hash": prepared.get("proposal_hash"),
+        }
+
+        def finish(status, msg, **extra):
+            event = {**decision, "name": name, "status": status, "reason": msg,
+                     **{k: v for k, v in extra.items() if k != "validation_report"}}
+            result = {**event, **extra}
+            try:
+                self._record(name, event)
+            except (OSError, RuntimeError, ValueError) as err:
+                result["auxiliary_errors"] = [str(err)]
+            return result
+
+        try:
+            if not event_id:
+                return finish("deferred", "missing_prepared_event")
+            # Idempotency: reuse already published result for the same event_id with 0 validation calls.
+            completed = self._completed(name, event_id)
+            if completed is not None:
+                if completed.get("content_hash") == prepared.get("candidate_bytes_hash"):
+                    return completed
+                return finish("conflict", "Maintenance event has already published a different candidate")
+
+            review = draft.get("review") or {}
+            if review.get("status") != "approved" or not review.get("approved_case_hash"):
+                manifest_check = validation_gate.freeze_manifest()
+                if not manifest_check.reason and any(
+                    case.get("archived") is not True
+                    and (
+                        case.get("id") == draft_id
+                        or (
+                            case.get("skill_id") == name
+                            and case.get("split") == "development"
+                            and draft.get("input_fingerprint")
+                            and case.get("input_fingerprint") == draft.get("input_fingerprint")
+                        )
+                    )
+                    for case in manifest_check.cases
+                ):
+                    return finish("deferred", "approval_not_finalized")
+                return finish("deferred", "current_replay_not_approved")
+            if (
+                prepared.get("source_turn_id") != draft.get("source_turn_id")
+                or prepared.get("input_fingerprint") != draft.get("input_fingerprint")
+            ):
+                return finish("conflict", "Prepared candidate does not match draft source identity")
+
+            # Verify original proposal artifact exists and matches recorded proposal_hash.
+            prop_path = Path(str(prepared.get("proposal_ref", "")))
+            if prop_path.parent != self.root / "proposals" or prop_path.suffix != ".json":
+                return finish("conflict", "Prepared proposal reference is invalid")
+            reject_symlinks(prop_path)
+            prop_raw = prop_path.read_text(encoding="utf-8")
+            if sha(prop_raw) != prepared.get("proposal_hash"):
+                return finish("conflict", "Prepared proposal hash mismatch")
+            prop_doc = json.loads(prop_raw)
+            if prop_doc.get("event_id") != event_id:
+                return finish("conflict", "Prepared proposal belongs to a different event")
+            proposal = prop_doc.get("proposal") or {}
+
+            # Verify live baseline matches recorded baseline_identity.
+            catalog = self.skills.capture_catalog()
+            is_create = bool(prepared.get("is_create")) or action == "create"
+            if is_create:
+                if name in catalog:
+                    return finish("deferred", "baseline_drifted")
+                baseline = self._null_baseline(name)
+            else:
+                baseline = catalog.get(name)
+                if baseline is None:
+                    return finish("deferred", "baseline_drifted")
+            if baseline.identity() != prepared.get("baseline_identity"):
+                return finish("deferred", "baseline_drifted")
+            decision["target"] = baseline.identity()
+            decision["skill_path"] = str(baseline.path)
+
+            # Verify the independent append-only staging event recorded candidate_hash, proposal_hash, and window_hash.
+            staging_history = self._history_for(sha(str(baseline.path) + "\0" + name))
+            staging_event = next(
+                (
+                    row
+                    for row in reversed(staging_history)
+                    if row.get("event_id") == event_id
+                    and row.get("status") == "deferred"
+                    and row.get("reason") == "current_replay_not_approved"
+                    and row.get("replay_draft_id") == draft_id
+                    and not row.get("reused_existing_draft")
+                    and isinstance(row.get("candidate_hash"), str)
+                ),
+                None,
+            )
+            if staging_event is None:
+                return finish("conflict", "Prepared candidate lacks a recorded staging event")
+            if (
+                staging_event.get("proposal_hash") != prepared.get("proposal_hash")
+                or staging_event.get("window_hash") != prepared.get("window_hash")
+                or staging_event.get("candidate_hash") != prepared.get("candidate_bytes_hash")
+            ):
+                return finish("conflict", "Prepared candidate metadata conflicts with recorded staging event")
+            if (
+                proposal.get("name") != name
+                or proposal.get("action", "apply") != action
+            ):
+                return finish("conflict", "Prepared candidate does not match original proposal")
+
+            # Verify scoring configuration and executor versions did not drift.
+            current_metric_config = {
+                "metric": getattr(validation_gate, "gate_metric", self.gate_metric),
+                "mixed_weight": getattr(validation_gate, "mixed_weight", 0.5),
+            }
+            if (
+                prepared.get("metric_config") != current_metric_config
+                or prepared.get("executor_version") != EXECUTOR_VERSION
+                or prepared.get("scoring_version") != SCORING_VERSION
+            ):
+                return finish("deferred", "scoring_config_drifted")
+
+            # Freeze both windows from one manifest read using the exact exclusion fingerprint from proposal time.
+            manifest_window = validation_gate.freeze_manifest()
+            if manifest_window.reason:
+                return finish("deferred", manifest_window.reason)
+            exclude_turn_id = prepared.get("exclude_turn_id") or draft.get("source_turn_id")
+            exclude_fp = prepared.get("exclude_task_fingerprint")
+            if exclude_fp is None and isinstance(draft.get("case"), dict):
+                exclude_fp = _task_fingerprint(draft["case"])
+            frozen_plan = validation_gate.resolve_plan(
+                name,
+                splits=("validation",),
+                window=manifest_window,
+                exclude_turn_id=exclude_turn_id,
+                exclude_task_fingerprint=exclude_fp,
+            )
+            if frozen_plan.reason:
+                return finish("deferred", frozen_plan.reason)
+            if frozen_plan.version != prepared.get("window_hash"):
+                return finish("deferred", "validation_window_drifted")
+
+            development_plan = validation_gate.resolve_plan(
+                name, splits=("development",), window=manifest_window
+            )
+            if development_plan.reason:
+                return finish("deferred", development_plan.reason)
+            approved_case_id = str(review.get("approved_case_id") or draft_id)
+            live_approved_case = next(
+                (c for c in development_plan.cases if c.get("id") == approved_case_id), None
+            )
+            if live_approved_case is None or _replay_hash(live_approved_case) != review.get("approved_case_hash"):
+                return finish("deferred", "approved_case_drifted")
+            if self._has_unfinalized_approval(development_plan):
+                return finish("deferred", "approval_not_finalized")
+
+            # Reconstruct exact candidate bytes, verify against BOTH staging event and deterministic proposal replay.
+            candidate = self._load_staged_candidate(baseline, prepared)
+            if candidate.content_hash != staging_event["candidate_hash"]:
+                return finish("conflict", "Prepared candidate bytes do not match recorded staging hash")
+            if is_create:
+                recomputed = self._prepare(
+                    baseline,
+                    proposal.get("body"),
+                    "1.0.0",
+                    proposal.get("description", ""),
+                    proposal.get("when_to_use", ""),
+                )
+            else:
+                recomputed = self.apply(
+                    name,
+                    proposal.get("edits"),
+                    event_id=event_id,
+                    base_hash=baseline.content_hash,
+                    description=proposal.get("description"),
+                    when_to_use=proposal.get("when_to_use"),
+                    reason=reason,
+                    permission_mode=permission_mode,
+                    authorized=authorized,
+                    max_edits=prop_doc.get("edit_budget") or prepared.get("edit_budget"),
+                    _prepare_only=True,
+                    _expected_target=baseline,
+                )
+            if (
+                isinstance(recomputed, dict)
+                or recomputed.raw != candidate.raw
+                or recomputed.content_hash != candidate.content_hash
+                or recomputed.identity() != candidate.identity()
+            ):
+                return finish("conflict", "Prepared candidate does not match original proposal")
+            if not is_create:
+                self._check_focus(baseline, candidate)
+                if Counter(candidate.focus_items) - Counter(baseline.focus_items):
+                    return finish("rejected", "Only explicit expert annotation can add FOCUS clauses")
+            elif candidate.focus_items:
+                return finish("rejected", "Only explicit expert annotation can add FOCUS clauses")
+
+            self._bind_plan_metadata(decision, frozen_plan, validation_gate, development_plan)
+            decision["required_repair_case_ids"] = [approved_case_id]
+            decision["approved_case_id"] = approved_case_id
+            decision["approved_case_hash"] = review["approved_case_hash"]
+
+            # Record attempt-bound proposal copy referencing the exact original proposal_hash
+            # so _decision_artifact(decision, "proposal_ref", "proposals") validates cleanly.
+            prop_attempt_path = self.root / "proposals" / (sha(str(event_id)) + "-" + attempt_id + ".json")
+            reject_symlinks(prop_attempt_path)
+            prop_attempt_text = json.dumps(
+                {**decision, "proposal": proposal, "original_proposal_hash": prepared["proposal_hash"]},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            atomic(prop_attempt_path, prop_attempt_text)
+            decision["proposal_ref"] = str(prop_attempt_path)
+            decision["proposal_hash"] = sha(prop_attempt_text)
+
+            async with self._async_locks.setdefault(name, asyncio.Lock()):
+                completed = self._completed(name, event_id)
+                if completed is not None:
+                    return completed
+                scores = await self._run_gate(
+                    validation_gate, baseline, candidate, decision, run_context,
+                    plan=frozen_plan,
+                    development_plan=development_plan,
+                    required_repair_case_ids=(approved_case_id,),
+                )
+                result_refs = {"validation_report": scores}
+                if not scores.get("approved"):
+                    reason_rej = scores.get("reason", "Validation gate rejected candidate")
+                    if scores.get("execution_failed") or scores.get("deferred"):
+                        return finish("deferred", reason_rej, **result_refs)
+                    if not is_create:
+                        self._save_rejected_edit(name, {
+                            "event_id": event_id,
+                            "reason": reason_rej,
+                            "gate_action": scores.get("gate_action", "reject"),
+                            "current_score": (scores.get("old") or {}).get("score"),
+                            "candidate_score": (scores.get("candidate") or {}).get("score"),
+                            "edits_summary": json.dumps(proposal.get("edits", []), ensure_ascii=False)[:800],
+                            "skill_version": baseline.version,
+                        })
+                    return finish("rejected", reason_rej, **result_refs)
+                result = self._commit(
+                    baseline, candidate, event_id, reason, "validated",
+                    decision=decision, report=scores, plan=frozen_plan,
+                    development_plan=development_plan,
+                    required_repair_case_ids=(approved_case_id,),
+                    gate=validation_gate,
+                )
+                if result.get("status") == "updated":
+                    validation_gate.record_published(candidate, scores)
+                if not is_create:
+                    self._step_counts[name] = self._step_counts.get(name, 0) + 1
+                return {**result, **result_refs}
+        except asyncio.CancelledError:
+            finish("interrupted", "Resume cancelled")
+            raise
+        except BudgetExceeded:
+            return finish("deferred", "Maintenance budget exhausted")
+        except ValueError as error:
+            return finish("conflict" if "validation_report_ref" in decision else "rejected", str(error))
+        except Exception as error:
+            return finish("deferred", "Resume execution failed: " + type(error).__name__)
+
+    def _reverify_live_replay_approval(
+        self,
+        name: str,
+        decision: dict,
+        gate: SkillValidationGate,
+        development_plan,
+        required_repair_case_ids: Sequence[str],
+    ) -> None:
+        """Re-check under the publication lock that replay draft approval and case assertions are still valid."""
+        draft_id = decision.get("replay_draft_id")
+        if draft_id is not None or required_repair_case_ids:
+            if not isinstance(draft_id, str) or not draft_id:
+                raise ValueError("Required replay publication lacks a bound draft ID")
+            try:
+                live_draft = self.drafts.get(draft_id)
+            except (OSError, ValueError) as err:
+                raise ValueError(f"Replay draft is unavailable before publication: {err}") from None
+            live_review = live_draft.get("review") or {}
+            expected_case_id = decision.get("approved_case_id") or (
+                required_repair_case_ids[0] if required_repair_case_ids else draft_id
+            )
+            expected_case_hash = decision.get("approved_case_hash")
+            if (
+                live_review.get("status") != "approved"
+                or not live_review.get("approved_case_hash")
+                or (expected_case_hash and live_review.get("approved_case_hash") != expected_case_hash)
+                or live_review.get("approved_case_id") != expected_case_id
+            ):
+                raise ValueError("Replay draft approval was revoked before publication")
+            live_manifest = gate.freeze_manifest()
+            if live_manifest.reason:
+                raise ValueError(f"Validation manifest is invalid before publication: {live_manifest.reason}")
+            live_dev = gate.resolve_plan(name, splits=("development",), window=live_manifest)
+            if live_dev.reason or self._has_unfinalized_approval(live_dev):
+                raise ValueError("Approved replay window is invalid before publication")
+            for case_id in (required_repair_case_ids or (expected_case_id,)):
+                live_case = next((c for c in live_dev.cases if c.get("id") == case_id), None)
+                if live_case is None or _replay_hash(live_case) != live_review.get("approved_case_hash"):
+                    raise ValueError("Approved replay case was archived or modified before publication")
+        elif development_plan is not None and any(
+            c.get("source") == "replay" for c in development_plan.cases
+        ):
+            live_manifest = gate.freeze_manifest()
+            if live_manifest.reason:
+                raise ValueError(f"Validation manifest is invalid before publication: {live_manifest.reason}")
+            live_dev = gate.resolve_plan(name, splits=("development",), window=live_manifest)
+            if live_dev.reason or self._has_unfinalized_approval(live_dev):
+                raise ValueError("Approved replay window is invalid before publication")
+            live_by_id = {c.get("id"): c for c in live_dev.cases}
+            for frozen_case in development_plan.cases:
+                if frozen_case.get("source") != "replay":
+                    continue
+                cid = frozen_case.get("id")
+                live_case = live_by_id.get(cid)
+                if live_case is None or _replay_hash(live_case) != _replay_hash(frozen_case):
+                    raise ValueError("Approved replay case was archived or modified before publication")
+    def _has_unfinalized_approval(self, development_plan) -> bool:
+        """Require each development replay case to match its live approval receipt."""
+        for case in development_plan.cases:
+            if case.get("source") != "replay":
+                continue
+            case_id = case.get("id")
+            if not isinstance(case_id, str):
+                return True
+            try:
+                draft = self.drafts.get(case_id)
+            except (OSError, ValueError):
+                return True
+            review = draft.get("review") or {}
+            if (
+                review.get("status") != "approved"
+                or review.get("approved_case_id") != case_id
+                or review.get("approved_case_hash") != _replay_hash(case)
+            ):
+                return True
+        return False
+
     def _bind_plan_metadata(self, decision: dict, plan, gate, development_plan=None) -> None:
         decision.update(
             window_hash=plan.version,
@@ -1382,45 +1905,70 @@ class EvolutionStore:
             self.session.append("skill_proposal", dict(decision), checkpoint=True)
 
     @staticmethod
-    def _check_report(scores, baseline, candidate, decision, *, plan=None, development_plan=None, gate=None):
-        if plan is not None:
-            if gate is not None:
-                is_revoked = getattr(gate, "is_window_revoked", None)
-                windows = (window for window in (plan, development_plan) if window is not None)
-                if callable(is_revoked) and any(is_revoked(window.version) for window in windows):
-                    raise ValueError("Validation manifest or frozen window was revoked")
-            if (
-                decision.get("window_hash") != plan.version
-                or decision.get("development_window_hash") != (development_plan.version if development_plan else None)
-                or decision.get("executor_version") != EXECUTOR_VERSION
-                or decision.get("scoring_version") != SCORING_VERSION
-            ):
-                raise ValueError("Validation decision does not match frozen window metadata")
+    def _check_report(
+        scores,
+        baseline,
+        candidate,
+        decision,
+        *,
+        plan=None,
+        development_plan=None,
+        required_repair_case_ids: Sequence[str] = (),
+        gate=None,
+    ):
+        if plan is None or not isinstance(gate, SkillValidationGate) or not gate.is_scoped:
+            raise ValueError("Validated publication requires a frozen skill-level validation window")
+        gate.verify_window_origin(candidate.name, plan, development_plan, require_live_match=False)
+        is_revoked = getattr(gate, "is_window_revoked", None)
+        windows = (window for window in (plan, development_plan) if window is not None)
+        if callable(is_revoked) and any(is_revoked(window.version) for window in windows):
+            raise ValueError("Validation manifest or frozen window was revoked")
+        if (
+            decision.get("window_hash") != plan.version
+            or decision.get("development_window_hash") != (development_plan.version if development_plan else None)
+            or decision.get("executor_version") != EXECUTOR_VERSION
+            or decision.get("scoring_version") != SCORING_VERSION
+        ):
+            raise ValueError("Validation decision does not match frozen window metadata")
         config = decision.get("metric_config", {})
         verify_validation_report(
-            scores, baseline, candidate, plan=plan, development_plan=development_plan,
-            metric=config.get("metric"), mixed_weight=config.get("mixed_weight"),
+            scores,
+            baseline,
+            candidate,
+            plan=plan,
+            development_plan=development_plan,
+            required_repair_case_ids=required_repair_case_ids,
+            require_plan=True,
+            metric=config.get("metric"),
+            mixed_weight=config.get("mixed_weight"),
         )
 
     async def _run_gate(
-        self, gate, baseline, candidate, decision, run_context, *, plan=None, development_plan=None
+        self,
+        gate,
+        baseline,
+        candidate,
+        decision,
+        run_context,
+        *,
+        plan=None,
+        development_plan=None,
+        required_repair_case_ids: Sequence[str] = (),
     ):
+        if not isinstance(gate, SkillValidationGate) or not gate.is_scoped or plan is None:
+            raise ValueError("Validated publication requires a frozen skill-level validation window")
         try:
-            evaluate = getattr(gate, "evaluate", None)
-            if evaluate:
-                kwargs = {"context": run_context}
-                sig = inspect.signature(evaluate)
-                has_varkw = any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
-                )
-                if plan is not None and ("plan" in sig.parameters or has_varkw):
-                    kwargs["plan"] = plan
-                if development_plan is not None and ("development_plan" in sig.parameters or has_varkw):
-                    kwargs["development_plan"] = development_plan
-                scores = await evaluate(baseline, candidate, **kwargs)
-            else:
-                scores = await gate(baseline, candidate)
+            kwargs = {"context": run_context, "plan": plan}
+            sig = inspect.signature(gate.evaluate)
+            has_varkw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+            if development_plan is not None and ("development_plan" in sig.parameters or has_varkw):
+                kwargs["development_plan"] = development_plan
+            if required_repair_case_ids and ("required_repair_case_ids" in sig.parameters or has_varkw):
+                kwargs["required_repair_case_ids"] = tuple(required_repair_case_ids)
+            scores = await gate.evaluate(baseline, candidate, **kwargs)
             if not isinstance(scores, dict):
                 raise ValueError("Invalid validation report")
         except asyncio.CancelledError:
@@ -1433,7 +1981,7 @@ class EvolutionStore:
                       "reason": "Validation execution failed: " + type(error).__name__}
         scores = {
             "baseline": baseline.identity(), "candidate_identity": candidate.identity(),
-            "manifest_hash": plan.version if plan is not None else getattr(gate, "manifest_hash", None),
+            "manifest_hash": plan.version,
             **scores, "event_id": decision["event_id"], "attempt_id": decision["attempt_id"],
             "payload_attested": scores.get("baseline") == baseline.identity()
             and scores.get("candidate_identity") == candidate.identity()
@@ -1448,6 +1996,14 @@ class EvolutionStore:
         if self.session is not None:
             self.session.append("skill_validation", dict(decision), checkpoint=True)
         if scores.get("approved") is True:
-            self._check_report(scores, baseline, candidate, decision, plan=plan,
-                               development_plan=development_plan, gate=gate)
+            self._check_report(
+                scores,
+                baseline,
+                candidate,
+                decision,
+                plan=plan,
+                development_plan=development_plan,
+                required_repair_case_ids=required_repair_case_ids,
+                gate=gate,
+            )
         return scores

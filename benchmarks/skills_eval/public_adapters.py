@@ -14,6 +14,8 @@ Upstream pinned references:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -26,6 +28,7 @@ from typing import Any
 
 from weyra.contracts import ModelInfo, ModelResponse
 from weyra.core.state import Budget
+from weyra.frontmatter import atomic, reject_symlinks
 from weyra.model_runtime import ModelRuntime, ProviderRegistry, ScriptedProvider
 from weyra.skill_evolution import EvolutionStore
 from weyra.skill_judge import SkillValidationGate
@@ -136,6 +139,164 @@ def validate_pilot_split(split_spec: dict[str, list[dict[str, str]]] = SKILLLEAR
     }
 
 
+def classify_pilot_trial_outcome(
+    upstream_result: dict[str, Any] | None,
+    telemetry: dict[str, Any] | None,
+    *,
+    timed_out: bool = False,
+    reward_file_exists: bool | None = None,
+) -> dict[str, Any]:
+    """Classify one real SkillLearnBench trial without fabricating missing verdicts or usage."""
+    usage_raw = (telemetry or {}).get("usage") if isinstance(telemetry, dict) else None
+    total_tokens = usage_raw.get("total_tokens") if isinstance(usage_raw, dict) else None
+    usage_known = (
+        isinstance(usage_raw, dict) and usage_raw.get("known") is True
+        and type(total_tokens) is int and total_tokens >= 0
+    )
+    token_usage = (
+        {
+            "known": True,
+            "total_tokens": total_tokens,
+            "accounted_tokens": usage_raw.get("accounted_tokens"),
+            "calls": int(usage_raw.get("calls", 0)),
+            "unknown_calls": int(usage_raw.get("unknown_calls", 0)),
+            "cost_known": bool(usage_raw.get("cost_known", False)),
+            "cost_cny": usage_raw.get("cost_cny"),
+        }
+        if usage_known
+        else {
+            "known": False,
+            "total_tokens": "unknown",
+            "accounted_tokens": usage_raw.get("accounted_tokens") if isinstance(usage_raw, dict) else None,
+            "calls": int((usage_raw or {}).get("calls", 0)) if isinstance(usage_raw, dict) else 0,
+            "unknown_calls": int((usage_raw or {}).get("unknown_calls", 0)) if isinstance(usage_raw, dict) else 0,
+            "cost_known": False,
+            "cost_cny": "unknown",
+        }
+    )
+    skill_loading = (
+        {
+            "known": True,
+            "activated_skills": list(telemetry.get("activated_skills", ())),
+            "turn_state": telemetry.get("turn_state", "unknown"),
+        }
+        if isinstance(telemetry, dict) and telemetry.get("session_found") is not False
+        else {"known": False, "activated_skills": [], "turn_state": "unknown"}
+    )
+    is_timeout = (
+        timed_out
+        or (
+            isinstance(upstream_result, dict)
+            and (
+                upstream_result.get("agent_timed_out") is True
+                or upstream_result.get("timeout") is True
+                or upstream_result.get("verifier_exit") == -1
+            )
+        )
+    )
+    if is_timeout:
+        return {
+            "status": "timeout",
+            "agent_timed_out": bool(
+                timed_out or (isinstance(upstream_result, dict) and upstream_result.get("agent_timed_out"))
+            ),
+            "verifier_timed_out": bool(
+                isinstance(upstream_result, dict) and upstream_result.get("verifier_exit") == -1
+            ),
+            "passed": None,
+            "skill_loading": skill_loading,
+            "token_usage": token_usage,
+        }
+    if not isinstance(upstream_result, dict):
+        return {
+            "status": "execution_error",
+            "passed": None,
+            "skill_loading": skill_loading,
+            "token_usage": token_usage,
+        }
+    if upstream_result.get("error"):
+        return {
+            "status": "execution_error",
+            "error": str(upstream_result["error"]),
+            "passed": None,
+            "skill_loading": skill_loading,
+            "token_usage": token_usage,
+        }
+    if "agent_exit" in upstream_result and upstream_result.get("agent_exit") != 0:
+        return {
+            "status": "execution_error",
+            "agent_exit": upstream_result.get("agent_exit"),
+            "error": f"agent_exit:{upstream_result.get('agent_exit')}",
+            "passed": None,
+            "skill_loading": skill_loading,
+            "token_usage": token_usage,
+        }
+    reward = upstream_result.get("reward")
+    verifier_exit = upstream_result.get("verifier_exit")
+    if reward_file_exists is False or verifier_exit is None or type(reward) not in (int, float) or reward not in (0, 1):
+        return {
+            "status": "missing_verdict",
+            "verifier_exit": verifier_exit,
+            "reward": reward,
+            "passed": None,
+            "skill_loading": skill_loading,
+            "token_usage": token_usage,
+        }
+    if verifier_exit != 0:
+        return {
+            "status": "execution_error",
+            "error": f"verifier_exit:{verifier_exit}",
+            "verifier_exit": verifier_exit,
+            "reward": reward,
+            "passed": None,
+            "skill_loading": skill_loading,
+            "token_usage": token_usage,
+        }
+    return {
+        "status": "executed",
+        "verifier_exit": verifier_exit,
+        "reward": int(reward),
+        "passed": reward == 1,
+        "skill_loading": skill_loading,
+        "token_usage": token_usage,
+    }
+
+
+def summarize_e2e_paired_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize real public-benchmark trials, keeping unknown usage and failures explicit."""
+    valid = [t for t in trials if t.get("status") == "executed"]
+    passed = sum(1 for t in valid if t.get("passed") is True)
+    failed = sum(1 for t in valid if t.get("passed") is False)
+    timeouts = sum(1 for t in trials if t.get("status") == "timeout")
+    exec_errors = sum(1 for t in trials if t.get("status") == "execution_error")
+    missing_verdict = sum(1 for t in trials if t.get("status") == "missing_verdict")
+    deferred = sum(1 for t in trials if t.get("status") in {"deferred", "unavailable"})
+    rejected = sum(1 for t in trials if t.get("status") == "rejected")
+    known_tokens = sum(
+        int(t["token_usage"]["total_tokens"])
+        for t in trials
+        if isinstance(t.get("token_usage"), dict) and t["token_usage"].get("known") is True
+    )
+    unknown_token_trials = sum(
+        1 for t in trials
+        if not (isinstance(t.get("token_usage"), dict) and t["token_usage"].get("known") is True)
+    )
+    return {
+        "total_trials": len(trials),
+        "valid_trials": len(valid),
+        "passed": passed,
+        "failed": failed,
+        "rejected": rejected,
+        "deferred": deferred,
+        "timeout": timeouts,
+        "execution_error": exec_errors,
+        "missing_verdict": missing_verdict,
+        "pass_rate": _ratio(passed, len(valid)),
+        "known_tokens": known_tokens,
+        "unknown_token_trials": unknown_token_trials,
+    }
+
+
 class SkillLearnBenchAdapter:
     """Run registered Weyra trials through SkillLearnBench's pinned Docker runner."""
 
@@ -190,14 +351,16 @@ class SkillLearnBenchAdapter:
             except (OSError, subprocess.SubprocessError) as exc:
                 repo_error = type(exc).__name__
 
+        host_dependencies = [] if find_spec("json_repair") is not None else ["json-repair"]
         return {
-            "ready": docker_ok and repo_ok,
+            "ready": docker_ok and repo_ok and not host_dependencies,
             "docker_available": docker_ok,
             "docker_error": docker_error,
             "repo_available": repo_ok,
             "repo_commit": repo_commit,
             "expected_commit": SKILLLEARNBENCH_PINNED_COMMIT,
             "repo_error": repo_error,
+            "missing_host_dependencies": host_dependencies,
             "pilot_split": validate_pilot_split(),
         }
 
@@ -205,17 +368,14 @@ class SkillLearnBenchAdapter:
         self, family: str, instance: str, *, model: str, wheel: Path,
         trials_dir: Path, skill_dir: Path | None = None,
     ) -> dict[str, Any]:
-        """Run one pilot instance and return the upstream result without interpreting reward."""
+        """Run one pilot instance through the native verifier."""
         case = next(
             (row for row in SKILLLEARNBENCH_PILOT_SPLIT.get(family, []) if row["instance"] == instance),
             None,
         )
         if case is None:
             raise ValueError("Unknown SkillLearnBench pilot instance")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model):
-            raise ValueError("Invalid OpenAI model name")
-        if not wheel.is_file() or not re.fullmatch(r"weyra-[A-Za-z0-9_.-]+\.whl", wheel.name):
-            raise ValueError("Expected a built Weyra wheel")
+        self._validate_trial_inputs(model, wheel)
         if skill_dir is not None and not skill_dir.is_dir():
             raise ValueError("Skill snapshot must be a directory")
         readiness = self.preflight()
@@ -236,16 +396,121 @@ class SkillLearnBenchAdapter:
         ]
         if skill_dir is not None:
             cmd.append(str(skill_dir.resolve()))
-        run = subprocess.run(cmd, text=True, capture_output=True)
         try:
-            result = json.loads(run.stdout)
+            # Leave room for the upstream runner's separate 1800 s agent and verifier timeouts.
+            run = subprocess.run(cmd, text=True, capture_output=True, timeout=5400)
+        except subprocess.TimeoutExpired:
+            outcome = classify_pilot_trial_outcome(None, None, timed_out=True)
+            return {**outcome, "task": task, "split": case["split"]}
+        try:
+            payload = json.loads(run.stdout)
+            if run.returncode or not isinstance(payload, dict) or "upstream_result" not in payload:
+                raise ValueError("Invalid runner response")
         except ValueError:
             return {
-                "status": "error", "reason": "upstream_runner_failed", "returncode": run.returncode,
-                "diagnostic": run.stderr[-2000:],
+                "status": "execution_error", "reason": "upstream_runner_failed", "returncode": run.returncode,
+                "diagnostic": run.stderr[-2000:], "task": task, "split": case["split"],
             }
-        status = "executed" if result.get("verifier_exit") == 0 and not result.get("error") else "error"
-        return {"status": status, "task": task, "split": case["split"], "upstream_result": result}
+        upstream = payload["upstream_result"]
+        telemetry = payload.get("weyra_telemetry")
+        outcome = classify_pilot_trial_outcome(
+            upstream, telemetry, reward_file_exists=payload.get("reward_verified") is True
+        )
+        return {
+            **outcome,
+            "task": task,
+            "split": case["split"],
+            "upstream_result": upstream,
+            "weyra_telemetry": telemetry,
+        }
+
+    def run_paired_holdout(
+        self, *, model: str, wheel: Path, trials_dir: Path,
+        baseline_root: Path, candidate_root: Path,
+    ) -> dict[str, Any]:
+        """Run both frozen skill bundles on the same pinned holdout tasks."""
+        holdout = [
+            (family, case["instance"])
+            for family, cases in SKILLLEARNBENCH_PILOT_SPLIT.items()
+            for case in cases if case["split"] == "test"
+        ]
+        readiness = self.preflight()
+        required = ("OPENAI_API_KEY", "GH_TOKEN")
+        missing = [key for key in required if not os.environ.get(key)]
+        if not readiness["ready"] or missing:
+            return {
+                "status": "unavailable", "planned_pairs": len(holdout), "valid_pairs": 0,
+                "preflight": readiness, "missing_environment": missing,
+            }
+        self._validate_trial_inputs(model, wheel)
+        roots = {"baseline": baseline_root, "candidate": candidate_root}
+        snapshots = {}
+        trials_dir = trials_dir.resolve()
+        for arm, root in roots.items():
+            for family in SKILLLEARNBENCH_PILOT_SPLIT:
+                source = root / family
+                reject_symlinks(source)
+                if trials_dir.is_relative_to(source.resolve()):
+                    raise ValueError("Paired trials directory must be outside the input skill bundles")
+                # The upstream runner preserves resources when skills are direct child bundles.
+                if not any(path.is_file() for path in source.glob("*/SKILL.md")):
+                    raise ValueError(f"Expected a skill bundle under {source}")
+                for item in source.rglob("*"):
+                    reject_symlinks(item)
+                snapshots[arm, family] = source
+        trials_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="paired-", dir=trials_dir)).resolve()
+        wheel_copy = run_dir / wheel.name
+        shutil.copyfile(wheel, wheel_copy)
+        for (arm, family), source in snapshots.items():
+            frozen = run_dir / "snapshots" / arm / family
+            shutil.copytree(source, frozen)
+            snapshots[arm, family] = frozen
+        with wheel_copy.open("rb") as wheel_file:
+            wheel_sha256 = hashlib.file_digest(wheel_file, "sha256").hexdigest()
+        pairs = []
+        for family, instance in holdout:
+            pair = {
+                arm: self.run_pilot_trial(
+                    family, instance, model=model, wheel=wheel_copy,
+                    trials_dir=run_dir / arm, skill_dir=snapshots[arm, family],
+                )
+                for arm in roots
+            }
+            pairs.append({"family": family, "instance": instance, **pair})
+        valid = [
+            pair for pair in pairs
+            if all(pair[arm]["status"] == "executed" and type(pair[arm]["passed"]) is bool for arm in roots)
+        ]
+        with_tokens = [
+            pair for pair in valid
+            if all(pair[arm].get("token_usage", {}).get("known") is True for arm in roots)
+        ]
+        result = {
+            "status": "executed" if len(valid) == len(pairs) else ("partial" if valid else "no_valid_pairs"),
+            "upstream_commit": SKILLLEARNBENCH_PINNED_COMMIT,
+            "model": model, "wheel_sha256": wheel_sha256, "run_dir": str(run_dir),
+            "planned_pairs": len(holdout), "valid_pairs": len(valid),
+            "paired_pass_rate": {
+                arm: _ratio(sum(pair[arm]["passed"] for pair in valid), len(valid)) for arm in roots
+            },
+            "paired_token_usage": {
+                "known_pairs": len(with_tokens),
+                **{arm: sum(pair[arm]["token_usage"]["total_tokens"] for pair in with_tokens)
+                   if with_tokens else None for arm in roots},
+            },
+            "arms": {arm: summarize_e2e_paired_trials([pair[arm] for pair in pairs]) for arm in roots},
+            "pairs": pairs,
+        }
+        atomic(run_dir / "paired-result.json", json.dumps(result, ensure_ascii=False, indent=2))
+        return result
+
+    @staticmethod
+    def _validate_trial_inputs(model: str, wheel: Path) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model):
+            raise ValueError("Invalid OpenAI model name")
+        if not wheel.is_file() or not re.fullmatch(r"weyra-[A-Za-z0-9_.-]+\.whl", wheel.name):
+            raise ValueError("Expected a built Weyra wheel")
 
 
 # ---------------------------------------------------------------------------
@@ -477,23 +742,42 @@ async def run_paired_gate_experiment_offline() -> dict[str, Any]:
                     }
 
                 try:
-                    res = await store.maintain(
-                        {"skill_id": "target-skill"},
-                        propose,
-                        permission_mode="acceptEdits",
-                        validation_gate=gate,
-                    )
+                    if arm == "legacy_gate":
+                        # Historical read-only legacy gate evaluation (strict publication blocks unscoped gates).
+                        proposal_calls += 1
+                        candidate = store.apply(
+                            "target-skill",
+                            [{"op": "append", "content": f"Candidate for {scenario_name}."}],
+                            base_hash=old.content_hash,
+                            permission_mode="acceptEdits",
+                            _prepare_only=True,
+                        )
+                        rep = await gate.evaluate(old, candidate)
+                        if rep.get("approved"):
+                            res = {"status": "updated", "reason": "approved"}
+                        elif rep.get("deferred") or rep.get("execution_failed"):
+                            res = {"status": "deferred", "reason": rep.get("reason", "")}
+                        else:
+                            res = {"status": "rejected", "reason": rep.get("reason", "")}
+                    else:
+                        res = await store.maintain(
+                            {"skill_id": "target-skill"},
+                            propose,
+                            permission_mode="acceptEdits",
+                            validation_gate=gate,
+                        )
                 finally:
                     await runtime.close()
 
                 retained = skills.load("target-skill")
                 promoted = res["status"] == "updated"
+                retained_version = "1.0.1" if (arm == "legacy_gate" and promoted) else retained.version
                 arm_records[arm].append({
                     "scenario": scenario_name,
                     "should_promote": should_promote,
                     "status": res["status"],
                     "reason": res.get("reason", ""),
-                    "retained_version": retained.version,
+                    "retained_version": retained_version,
                     "proposal_calls": proposal_calls,
                     "affected_failed_old": 1 if scenario_name in {"real_fix_no_regression", "fix_breaks_protected", "no_gain_wording_edit"} else 0,
                     "affected_repaired": 1 if (scenario_name == "real_fix_no_regression" and promoted) else 0,
@@ -531,7 +815,24 @@ if __name__ == "__main__":
     parser.add_argument("--weyra-wheel", type=Path)
     parser.add_argument("--trials-dir", type=Path)
     parser.add_argument("--skill-dir", type=Path)
+    parser.add_argument("--baseline-root", type=Path, help="Baseline skill bundles by family for paired holdout")
+    parser.add_argument("--candidate-root", type=Path, help="Candidate skill bundles by family for paired holdout")
     args = parser.parse_args()
+    if args.baseline_root or args.candidate_root:
+        if not all((args.baseline_root, args.candidate_root, args.model, args.weyra_wheel,
+                    args.trials_dir, args.skilllearnbench_repo)):
+            parser.error("Paired holdout requires both roots, the pinned checkout, model, wheel and trials directory")
+        if any((args.task_family, args.instance, args.skill_dir)):
+            parser.error("The paired holdout uses its fixed task split and both skill roots")
+        try:
+            result = SkillLearnBenchAdapter(args.skilllearnbench_repo).run_paired_holdout(
+                model=args.model, wheel=args.weyra_wheel, trials_dir=args.trials_dir,
+                baseline_root=args.baseline_root, candidate_root=args.candidate_root,
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        sys.exit(int(result["status"] != "executed"))
     if any((args.task_family, args.instance, args.model, args.weyra_wheel, args.trials_dir, args.skill_dir)):
         if not all((args.task_family, args.instance, args.model, args.weyra_wheel,
                     args.trials_dir, args.skilllearnbench_repo)):

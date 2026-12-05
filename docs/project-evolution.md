@@ -108,10 +108,11 @@
 - 既有技能的两臂均加载对应快照。独立验证要求至少一条受影响用例由失败转为通过，并保住此前通过的用例。发布事务重新校验两个窗口、版本和载入哈希，从产物与两轮主观裁判证据复核得分。 [门禁和报告](../weyra/skill_judge.py) · [发布事务](../weyra/skill_evolution.py)
 - 回放草稿经过人工登记后进入开发集。会话事件保存回放元数据。审批保留清单原有分组，并拒绝与现有验收断言冲突的重复登记。 [回放与审批](../weyra/skill_replay.py)
 - 对 6 个固定本地合成场景配对复核，旧门禁误晋升 3 次，技能级门禁误晋升 0 次。Alibaba `skill-up` 原生规则判题冒烟通过 3 个子用例。SkillLearnBench 完成固定版本与入口预检，当前环境缺少 Docker 守护进程和模型凭据，公开留出集结果为 `N/A`。 [公开评测适配与复现](skill-evolution.md#公开基准与合成门禁对照)
+- 12 月 5 日本地复验覆盖审批撤销与发布互斥、候选溯源、旧草稿复用与审计失败重试、复跑预算和原生验证器判定。新增 5 道公开留出题的配对入口，继续使用固定版本的上游 runner 与验证器。 [回归测试](../tests/test_skill_evolution_closing.py) · [公开评测适配](../benchmarks/skills_eval/public_adapters.py)
 
 ## 当前基线验收汇总
 
-本次发布前通过 **8 个离线测试文件、141 项 pytest 用例**。同时通过 Ruff、`git diff --check`、源码与 TUI 冒烟、零 API 可靠性基准及历史 Polyglot 结果离线复算。TUI 回归需要安装 `[tui]`。
+12 月 5 日本地工作树通过 **166 项 pytest 用例**，并通过 Ruff、`git diff --check`、源码与 TUI 冒烟、零 API 可靠性基准及 wheel 构建。12 月 4 日发布前通过 141 项用例，并完成历史 Polyglot 结果离线复算。TUI 回归需要安装 `[tui]`。
 
 - 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
@@ -119,6 +120,7 @@
 - 记忆证据溯源、后台周期复盘与旧版读取回归（8 项）：[`tests/test_memory_capture.py`](../tests/test_memory_capture.py)
 - 技能发现、演进护栏、验证缓存、回滚归档及 SkillDiff 回归（52 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
 - 技能级选题、双窗口发布证据、回放审核和基准适配（35 项）：[`tests/test_skill_scoped_regression.py`](../tests/test_skill_scoped_regression.py)
+- 回放闭环、发布并发、预算及公开评测配对（25 项）：[`tests/test_skill_evolution_closing.py`](../tests/test_skill_evolution_closing.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)
 
