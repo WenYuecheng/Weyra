@@ -475,13 +475,16 @@ class SkillValidationGate:
             if case["split"] == "validation":
                 if exclude_turn_id and case.get("source_turn_id") == exclude_turn_id:
                     continue
-                if exclude_task_fingerprint and _task_fingerprint(case) == exclude_task_fingerprint:
+                if exclude_task_fingerprint and exclude_task_fingerprint in {
+                    _task_fingerprint(case), _task_fingerprint(case, normalize_paths=True),
+                }:
                     continue
             selected.append(case)
-        reason = ""
+        overlaps = _development_overlaps(selected, cases) if "validation" in split_tuple else {}
+        reason = overlaps.get(skill_name, "")
         if not selected:
             reason = "no_matching_validation_cases"
-        elif "validation" in split_tuple:
+        elif not reason and "validation" in split_tuple:
             if skill_name is None:
                 counts_by_skill: dict[str, int] = {}
                 for case in selected:
@@ -493,13 +496,14 @@ class SkillValidationGate:
                     if case["role"] == "affected"
                     and case["split"] == "validation"
                     and counts_by_skill.get(case["skill_id"], 0) <= MAX_VAL_CASES_PER_SKILL
+                    and case["skill_id"] not in overlaps
                 }
                 had_affected = any(
                     case["role"] == "affected" and case["split"] == "validation" for case in selected
                 )
                 selected = [case for case in selected if case["skill_id"] in valid_skills]
                 if not selected:
-                    reason = (
+                    reason = next(iter(overlaps.values()), "") or (
                         "validation_window_limit_exceeded"
                         if had_affected
                         else "no_affected_validation_cases"
@@ -527,6 +531,12 @@ class SkillValidationGate:
         if not reason:
             self._issued_windows[(result.version, skill_name or "", split_tuple)] = window.version
         return result
+
+    def verify_independent_inputs(self, plan: ReplayWindow, manifest: ReplayWindow) -> None:
+        """Reject a frozen validation input that now also appears in development history."""
+        overlaps = _development_overlaps(plan.cases, manifest.cases)
+        if overlaps:
+            raise ValueError(next(iter(overlaps.values())))
 
     def verify_window_origin(
         self,
@@ -1193,14 +1203,34 @@ def _is_deferred_reason(reason: str) -> bool:
     return reason in _DEFERRED_REASONS or reason.startswith((
         "validation_window_limit_exceeded:",
         "development_window_limit_exceeded:",
+        "validation_development_overlap:",
     ))
 
 
-def _task_fingerprint(case: dict) -> str:
+def _task_fingerprint(case: dict, *, normalize_paths: bool = False) -> str:
+    files = case.get("files", {})
+    if normalize_paths:
+        # Frozen manifests sort their fixture keys before the executor writes them.
+        files = {PurePosixPath(path).as_posix(): text for path, text in sorted(files.items())}
     return _digest({
-        "prompt": str(case.get("prompt", "")).strip(),
-        "files": case.get("files", {}),
+        "prompt": str(case.get("prompt", case.get("task", ""))).strip(),
+        "files": files,
     })
+
+
+def _development_overlaps(selected: Sequence[dict], manifest: Sequence[dict]) -> dict[str, str]:
+    history = {
+        (case["skill_id"], _task_fingerprint(case, normalize_paths=True)): case["id"]
+        for case in manifest if case["split"] == "development"
+    }
+    overlaps = {}
+    for case in selected:
+        if case["split"] == "validation":
+            skill_id = case["skill_id"]
+            development_id = history.get((skill_id, _task_fingerprint(case, normalize_paths=True)))
+            if development_id is not None:
+                overlaps.setdefault(skill_id, f"validation_development_overlap:{case['id']}/{development_id}")
+    return overlaps
 
 
 def _failed_checks(result: dict) -> set[str]:

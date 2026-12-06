@@ -992,7 +992,7 @@ class EvolutionStore:
                     required_repair_case_ids=required_repair_case_ids, gate=gate,
                 )
                 self._reverify_live_replay_approval(
-                    name, decision, gate, development_plan, required_repair_case_ids,
+                    name, decision, gate, plan, development_plan, required_repair_case_ids,
                 )
                 if (report.get("event_id") != event_id
                         or report.get("proposal_hash") != decision.get("proposal_hash")
@@ -1366,9 +1366,10 @@ class EvolutionStore:
                     return finish("deferred", "Automated maintenance requires a scoped SkillValidationGate")
 
                 if requires_replay_approval:
-                    draft = build_replay_draft(self.skills.root, frozen_evidence, skill_id=name)
-                    if not draft.get("replayable"):
-                        return finish("deferred", draft.get("reason") or "replay_not_replayable")
+                    draft = build_replay_draft(
+                        self.skills.root, frozen_evidence, skill_id=name,
+                        session_id=getattr(self.session, "session_id", None), fallback_turn_id=event_id,
+                    )
                     staged_path = self._stage_candidate(event_id, attempt_id, candidate)
                     prepared_meta = {
                         "event_id": event_id,
@@ -1669,7 +1670,7 @@ class EvolutionStore:
                 return finish("deferred", manifest_window.reason)
             exclude_turn_id = prepared.get("exclude_turn_id") or draft.get("source_turn_id")
             exclude_fp = prepared.get("exclude_task_fingerprint")
-            if exclude_fp is None and isinstance(draft.get("case"), dict):
+            if "exclude_task_fingerprint" not in prepared and isinstance(draft.get("case"), dict):
                 exclude_fp = _task_fingerprint(draft["case"])
             frozen_plan = validation_gate.resolve_plan(
                 name,
@@ -1809,10 +1810,15 @@ class EvolutionStore:
         name: str,
         decision: dict,
         gate: SkillValidationGate,
+        plan,
         development_plan,
         required_repair_case_ids: Sequence[str],
     ) -> None:
-        """Re-check under the publication lock that replay draft approval and case assertions are still valid."""
+        """Re-check input isolation and live replay approval under the publication lock."""
+        live_manifest = gate.freeze_manifest()
+        if live_manifest.reason:
+            raise ValueError(f"Validation manifest is invalid before publication: {live_manifest.reason}")
+        gate.verify_independent_inputs(plan, live_manifest)
         draft_id = decision.get("replay_draft_id")
         if draft_id is not None or required_repair_case_ids:
             if not isinstance(draft_id, str) or not draft_id:
@@ -1833,9 +1839,6 @@ class EvolutionStore:
                 or live_review.get("approved_case_id") != expected_case_id
             ):
                 raise ValueError("Replay draft approval was revoked before publication")
-            live_manifest = gate.freeze_manifest()
-            if live_manifest.reason:
-                raise ValueError(f"Validation manifest is invalid before publication: {live_manifest.reason}")
             live_dev = gate.resolve_plan(name, splits=("development",), window=live_manifest)
             if live_dev.reason or self._has_unfinalized_approval(live_dev):
                 raise ValueError("Approved replay window is invalid before publication")
@@ -1846,9 +1849,6 @@ class EvolutionStore:
         elif development_plan is not None and any(
             c.get("source") == "replay" for c in development_plan.cases
         ):
-            live_manifest = gate.freeze_manifest()
-            if live_manifest.reason:
-                raise ValueError(f"Validation manifest is invalid before publication: {live_manifest.reason}")
             live_dev = gate.resolve_plan(name, splits=("development",), window=live_manifest)
             if live_dev.reason or self._has_unfinalized_approval(live_dev):
                 raise ValueError("Approved replay window is invalid before publication")

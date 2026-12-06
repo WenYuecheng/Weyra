@@ -599,6 +599,8 @@ class CodingLifecycle:
                         if structured["name"] not in used:
                             used.append(structured["name"])
                 window = {"user": text, "assistant": result}
+                if self.enable_evolution and self._last_turn_id:
+                    window["turn_id"] = self._last_turn_id
                 if self._last_replay_snapshot is not None:
                     snap = dict(self._last_replay_snapshot)
                     for tname in tool_calls:
@@ -607,8 +609,6 @@ class CodingLifecycle:
                             snap["reason"] = snap.get("reason") or ("unsupported_tool:" + tname)
                             break
                     window["replay"] = snap
-                    if self._last_turn_id:
-                        window["turn_id"] = self._last_turn_id
                 if (
                     self.enable_evolution
                     or tool_calls

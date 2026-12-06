@@ -1,10 +1,7 @@
 """Bounded user replay evidence capture, immutable validation windows, and reviewable drafts.
 
-Restores Weyra's historical `ReplayCapture` and `ReplayWindow` from commit
-`d5f5c865334ef99b4040476a142d62fa4cdd5847`, and selectively adapts credential
-redaction (`redact`) and reviewable candidate-case drafts from
-`alibaba/skill-up` (`plugins/codex-skill-up/scripts/observer.py`,
-commit `4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f`).
+Reuses Weyra's historical capture and window code from `d5f5c86` and
+Alibaba skill-up's observation helpers via `weyra._skill_up_observer`.
 """
 
 from __future__ import annotations
@@ -20,12 +17,14 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 
+from weyra import _skill_up_observer
 from weyra.frontmatter import atomic, file_lock, reject_symlinks
 
 MAX_FILE_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 128 * 1024
 MAX_FILES = 8
 MAX_CONTEXT_CHARS = 8000
+MAX_RECONSTRUCTION_JSON_BYTES = 1_048_576
 MAX_PENDING_DRAFTS_PER_SKILL = 10
 MAX_PENDING_DRAFTS_PROJECT = 100
 VALID_DRAFT_STATUSES = frozenset({"pending", "approved", "rejected", "archived"})
@@ -34,17 +33,11 @@ VALID_DRAFT_STATUSES = frozenset({"pending", "approved", "rejected", "archived"}
 # from first-access file preimages alone; retain experience records without auto-replay.
 REPLAY_TOOLS = frozenset({"skill", "read_file", "write_file", "edit_file"})
 
-# Selective credential patterns adapted from alibaba/skill-up observer.py (4eac9f12)
-# plus standard provider token formats.
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+# Keep Weyra's additional patterns alongside the upstream observer's rules.
+_EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b")),
-    ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b")),
-    ("google_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("github_token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b")),
-    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
     ("kv_secret", re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password|passwd)\s*[:=]\s*['\"]?[^\s'\",;]{6,}['\"]?")),
 )
 
@@ -61,22 +54,18 @@ def _hash(value) -> str:
 
 def contains_secret(text: str) -> bool:
     """Return True if text matches any known credential/secret pattern."""
-    if not isinstance(text, str) or not text:
-        return False
-    return any(pattern.search(text) for _, pattern in _SECRET_PATTERNS)
+    return redact(text)[1]
 
 
 def redact(text: str) -> tuple[str, bool]:
     """Redact matched credential patterns, returning (redacted_text, had_secret)."""
     if not isinstance(text, str) or not text:
         return "", False
-    changed = False
-    out = text
-    for label, pattern in _SECRET_PATTERNS:
-        replaced, count = pattern.subn(f"[REDACTED:{label}]", out)
-        if count:
-            changed = True
-            out = replaced
+    out, categories = _skill_up_observer.redact(text)
+    changed = bool(categories)
+    for label, pattern in _EXTRA_SECRET_PATTERNS:
+        out, count = pattern.subn(f"[REDACTED:{label}]", out)
+        changed = changed or bool(count)
     return out, changed
 
 
@@ -151,21 +140,19 @@ class ReplayCapture:
 
 def replay_audit_window(window: dict) -> dict:
     """Keep replay metadata and redacted interaction text in shared audit records."""
+    safe_window = {
+        key: redact(value)[0] if isinstance(value, str) and key in {"user", "assistant", "feedback"} else value
+        for key, value in window.items() if key != "replay"
+    }
     replay = window.get("replay")
-    if not isinstance(replay, dict):
-        return window
-    return {
-        **{
-            key: redact(value)[0] if isinstance(value, str) and key in {"user", "assistant", "feedback"} else value
-            for key, value in window.items() if key != "replay"
-        },
-        "replay": {
+    if isinstance(replay, dict):
+        safe_window["replay"] = {
             "turn_id": replay.get("turn_id"),
             "complete": False,
-            "reason": replay.get("reason") or "replay_payload_not_persisted",
+            "reason": redact(replay.get("reason"))[0] or "replay_payload_not_persisted",
             "snapshot_hash": _hash(replay) if "files" in replay else replay.get("snapshot_hash"),
-        },
-    }
+        }
+    return safe_window
 
 
 @dataclass(frozen=True)
@@ -195,7 +182,10 @@ class ReplayWindow:
         return [case for case in self.cases if case["split"] == "validation"]
 
 
-def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) -> dict:
+def build_replay_draft(
+    project: Path | str, evidence: dict, *, skill_id: str, session_id: str | None = None,
+    fallback_turn_id: str = "unknown",
+) -> dict:
     """Build a redacted, pending-review regression draft from a turn's ReplayCapture and feedback.
 
     User feedback aids the reviewer but is NEVER promoted automatically into trusted assertions.
@@ -209,7 +199,7 @@ def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) ->
     turn_id = str(
         evidence.get("turn_id")
         or (snapshot.get("turn_id") if isinstance(snapshot, dict) else "")
-        or "unknown"
+        or fallback_turn_id
     )
 
     reason = ""
@@ -218,7 +208,7 @@ def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) ->
     if not isinstance(snapshot, dict):
         reason = "missing_replay_snapshot"
     elif not snapshot.get("complete"):
-        reason = str(snapshot.get("reason") or "incomplete_replay_snapshot")
+        reason = redact(snapshot.get("reason"))[0] or "incomplete_replay_snapshot"
     elif snapshot.get("context") or snapshot.get("system_instructions"):
         reason = "context_not_replayable"
     elif not redacted_user.strip() or len(redacted_user) > MAX_CONTEXT_CHARS:
@@ -242,17 +232,38 @@ def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) ->
                 written = [p for p in snapshot.get("written_paths", ()) if isinstance(p, str)]
 
     replayable = not reason
+    feedback_summary = redacted_feedback[:1000]
+    session_key = session_id or _hash(project_root)
+    observation = {
+        "host": {"name": "weyra"},
+        "skill": {"name": skill_id},
+        "attribution": {"method": "explicit" if evidence.get("skill_id") == skill_id else "resolved"},
+        "input": {"text": redacted_user[:MAX_CONTEXT_CHARS]},
+        "outcome": {
+            "status": str((evidence.get("trace_summary") or {}).get("turn_state") or ""),
+            "final_message": redact(evidence.get("assistant"))[0][:MAX_CONTEXT_CHARS],
+        },
+        "correlation": {"session_id": session_key, "turn_id": turn_id},
+        "feedback": {"comment": feedback_summary},
+    }
+    observation["id"] = _skill_up_observer.assign_observation_id(observation)
+    observation_case_id, description, draft_prompt = _skill_up_observer.candidate_case_fields(observation)
     input_fingerprint = _hash({
         "prompt": redacted_user.strip(),
         "files": files if replayable else {},
         "written_paths": written if replayable else [],
     })
-    draft_id = "replay-" + _hash({
+    identity = {
         "project": project_root,
         "source_turn_id": turn_id,
         "skill_id": skill_id,
         "input_fingerprint": input_fingerprint,
-    })[:16]
+    }
+    if not replayable:
+        # Incomplete captures of different sessions must never share a staged candidate.
+        identity["session"] = session_key
+        identity["feedback"] = feedback_summary
+    draft_id = "replay-" + _hash(identity)[:16]
 
     existing_inputs = set(files)
     written_set = set(written)
@@ -263,7 +274,10 @@ def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) ->
         "input_fingerprint": input_fingerprint,
         "replayable": replayable,
         "reason": reason,
-        "feedback_summary": redacted_feedback[:1000],
+        "feedback_summary": feedback_summary,
+        "observation_id": observation["id"],
+        "observation_case_id": observation_case_id,
+        "description": description,
         "review": {"status": "pending"},
         "case": {
             "id": draft_id,
@@ -273,8 +287,9 @@ def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) ->
             "source": "replay",
             "source_turn_id": turn_id,
             "input_fingerprint": input_fingerprint,
-            "prompt": redacted_user,
+            "prompt": draft_prompt,
             "files": files if replayable else {},
+            **({"replay_kind": "captured"} if replayable else {}),
             "rubric": "",
             "output_mode": "files" if written else "text",
             "expected_artifacts": {},
@@ -286,6 +301,47 @@ def build_replay_draft(project: Path | str, evidence: dict, *, skill_id: str) ->
             },
         },
     }
+
+
+def _reconstruction_inputs(reconstruction: dict) -> tuple[str, dict[str, str], list[str]]:
+    if not isinstance(reconstruction, dict) or reconstruction.keys() - {
+        "prompt", "files", "writable_input_paths",
+    }:
+        raise ValueError("Invalid reconstruction: expected prompt, files, and optional writable_input_paths")
+    prompt = reconstruction.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_CONTEXT_CHARS:
+        raise ValueError(f"Reconstruction needs a nonempty prompt of at most {MAX_CONTEXT_CHARS} characters")
+    if "\x00" in prompt or contains_secret(prompt):
+        raise ValueError("Reconstruction prompt contains binary data or credentials")
+    files = reconstruction.get("files")
+    if not isinstance(files, dict) or len(files) > MAX_FILES:
+        raise ValueError(f"Reconstruction needs an explicit files mapping of at most {MAX_FILES} files")
+    total_size = 0
+    for relative, content in files.items():
+        if not isinstance(relative, str) or not relative or any(ch in relative for ch in "\x00\\:"):
+            raise ValueError("Invalid reconstruction fixture path")
+        path = PurePosixPath(relative)
+        if (
+            not path.parts or path.is_absolute() or path.as_posix() != relative
+            or not {"..", ".weyra", ".git"}.isdisjoint(path.parts)
+            or any(part.startswith(".env") for part in path.parts)
+            or any(parent.as_posix() in files for parent in path.parents)
+            or contains_secret(relative)
+        ):
+            raise ValueError("Invalid reconstruction fixture path")
+        if not isinstance(content, str) or "\x00" in content or contains_secret(content):
+            raise ValueError("Reconstruction fixtures require text without credentials")
+        try:
+            size = len(content.encode("utf-8"))
+        except UnicodeError:
+            raise ValueError("Reconstruction fixtures require UTF-8 text") from None
+        total_size += size
+        if size > MAX_FILE_BYTES or total_size > MAX_SNAPSHOT_BYTES:
+            raise ValueError("Reconstruction fixtures exceed the replay input limits")
+    writable = reconstruction.get("writable_input_paths", [])
+    if not isinstance(writable, list) or any(not isinstance(p, str) or p not in files for p in writable):
+        raise ValueError("Reconstruction writable_input_paths must name supplied fixture files")
+    return prompt, dict(files), sorted(set(writable))
 
 
 class ReplayDraftStore:
@@ -349,6 +405,10 @@ class ReplayDraftStore:
                     and existing.get("skill_id") == skill_id
                     and existing.get("input_fingerprint") == input_fp
                     and existing.get("feedback_summary") == feedback_summary
+                    and (
+                        (draft.get("replayable") and existing.get("replayable"))
+                        or existing.get("id") == draft.get("id")
+                    )
                 ):
                     # Reuse the existing pending draft and its prepared candidate intact so
                     # source_turn_id, event_id, and candidate_bytes_hash never drift apart.
@@ -428,12 +488,14 @@ class ReplayDraftStore:
         rubric: str | None = None,
         criteria: list[str] | None = None,
         deterministic_only: bool | None = None,
+        reconstruction: dict | None = None,
     ) -> dict:
         """Approve a replay draft with explicit verified assertions and register it idempotently."""
         from weyra.skill_judge import (
             MAX_DEV_CASES_PER_SKILL,
             _manifest_case_key,
             _manifest_cases,
+            _task_fingerprint,
         )
 
         if split != "development":
@@ -445,11 +507,27 @@ class ReplayDraftStore:
         draft_path = self._path(draft_id)
         with self.approval_lock(mpath):
             draft = json.loads(draft_path.read_text(encoding="utf-8"))
-            if not draft.get("replayable"):
-                raise ValueError(
-                    f"Replay draft {draft_id} is not replayable: {draft.get('reason') or 'incomplete'}"
-                )
+            status = (draft.get("review") or {}).get("status")
+            if status not in {"pending", "approved"}:
+                raise ValueError("Only pending or previously approved drafts can be approved")
             case = json.loads(_json(draft["case"]))
+            if reconstruction is not None:
+                prompt, files, writable = _reconstruction_inputs(reconstruction)
+                case.update(
+                    prompt=prompt, files=files, replay_kind="reconstructed",
+                    rubric="", output_mode="text", expected_artifacts={},
+                    hard_constraints={
+                        "protected_input_paths": sorted(set(files) - set(writable)),
+                        "writable_input_paths": writable,
+                    },
+                )
+                case.pop("criteria", None)
+                case.pop("deterministic_only", None)
+                case["input_fingerprint"] = _task_fingerprint(case, normalize_paths=True)
+            elif not draft.get("replayable") and not (
+                status == "approved" and case.get("replay_kind") == "reconstructed"
+            ):
+                raise ValueError(f"Replay draft {draft_id} requires a reconstruction")
             case["split"] = split
             case["role"] = role
             if expected_artifacts is not None:
@@ -477,12 +555,10 @@ class ReplayDraftStore:
                 case["criteria"] = list(criteria)
             if deterministic_only is not None:
                 case["deterministic_only"] = deterministic_only
-            if (
-                not case.get("expected_artifacts")
-                and not (case.get("hard_constraints") or {}).get("expected_semantic_artifacts")
-                and not str(case.get("rubric", "")).strip()
-                and not case.get("criteria")
-            ):
+            semantic = case.get("hard_constraints", {}).get("expected_semantic_artifacts", {})
+            has_oracle = bool(case.get("expected_artifacts") or any(value != {} for value in semantic.values()))
+            has_criteria = bool(str(case.get("rubric", "")).strip() or case.get("criteria"))
+            if not has_oracle and (not has_criteria or case.get("deterministic_only") is True):
                 raise ValueError("Approving a replay draft requires explicit verified acceptance criteria")
 
             # Validate the candidate case against strict scoped manifest rules before writing.
@@ -493,14 +569,27 @@ class ReplayDraftStore:
             else:
                 manifest = {"cases": []}
             case_key = _manifest_case_key(manifest)
-            _manifest_cases(manifest, require_scoped=True)
+            live_cases = _manifest_cases(manifest, require_scoped=True)
+            reconstructed = case.get("replay_kind") == "reconstructed"
+            if reconstructed:
+                frozen_ids = (draft.get("prepared_candidate") or {}).get("ordered_case_ids")
+                for existing in live_cases:
+                    if (
+                        existing["split"] == "validation" and existing["skill_id"] == case["skill_id"]
+                        and existing.get("archived") is not True
+                        and (frozen_ids is None or existing["id"] in frozen_ids)
+                        and _task_fingerprint(existing, normalize_paths=True) == case["input_fingerprint"]
+                    ):
+                        raise ValueError(f"Reconstruction overlaps validation case {existing['id']}")
             cases = manifest[case_key]
             registered = next((
                 existing for existing in cases
                 if existing.get("archived") is not True
                 and (
                     existing.get("id") == case["id"] or (
-                        existing.get("skill_id") == case["skill_id"]
+                        not reconstructed
+                        and existing.get("replay_kind") != "reconstructed"
+                        and existing.get("skill_id") == case["skill_id"]
                         and existing.get("split") == case["split"]
                         and existing.get("input_fingerprint") == case.get("input_fingerprint")
                         and case.get("input_fingerprint")
@@ -524,6 +613,8 @@ class ReplayDraftStore:
                 atomic(mpath, json.dumps(manifest, ensure_ascii=False, indent=2))
             else:
                 identity_fields = {"id", "source_turn_id"}
+                if case.get("replay_kind", "captured") == registered.get("replay_kind", "captured"):
+                    identity_fields.add("replay_kind")
                 if {k: v for k, v in registered.items() if k not in identity_fields} != {
                     k: v for k, v in case.items() if k not in identity_fields
                 }:
@@ -614,6 +705,8 @@ def main(argv: list[str] | None = None) -> int:
     p_approve.add_argument("--draft-id", required=True)
     p_approve.add_argument("--manifest", type=Path)
     p_approve.add_argument("--role", default="affected", choices=("affected", "protected"))
+    p_approve.add_argument("--reconstruction-json", type=Path, metavar="PATH",
+                           help="JSON file containing a standalone prompt and fixed input files")
     p_approve.add_argument("--expected-artifacts-json")
     p_approve.add_argument("--expected-semantic-json")
     p_approve.add_argument("--rubric")
@@ -658,6 +751,17 @@ def main(argv: list[str] | None = None) -> int:
             mpath = _resolve_manifest_path(project, args.manifest)
             expected = json.loads(args.expected_artifacts_json) if args.expected_artifacts_json else None
             semantic = json.loads(args.expected_semantic_json) if args.expected_semantic_json else None
+            reconstruction = None
+            if args.reconstruction_json is not None:
+                if not args.reconstruction_json.is_file():
+                    raise ValueError("Reconstruction JSON path must point to a regular file")
+                with args.reconstruction_json.open("rb") as handle:
+                    data = handle.read(MAX_RECONSTRUCTION_JSON_BYTES + 1)
+                if len(data) > MAX_RECONSTRUCTION_JSON_BYTES:
+                    raise ValueError("Reconstruction JSON exceeds the input limit")
+                reconstruction = json.loads(data.decode("utf-8"))
+                if not isinstance(reconstruction, dict):
+                    raise ValueError("Reconstruction JSON must contain an object")
             out = drafts.approve(
                 args.draft_id,
                 mpath,
@@ -668,6 +772,7 @@ def main(argv: list[str] | None = None) -> int:
                 rubric=args.rubric,
                 criteria=args.criteria,
                 deterministic_only=args.deterministic_only,
+                reconstruction=reconstruction,
             )
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0

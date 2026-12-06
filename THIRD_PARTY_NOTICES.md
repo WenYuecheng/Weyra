@@ -125,20 +125,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-## Alibaba `skill-up` (Selective Protocol & Observer Patterns)
+## Alibaba `skill-up` (Observer Source and Evaluation Interfaces)
 
-Weyra selectively adapts credential redaction patterns, reviewable candidate-case
-drafts, named boolean criterion judgment schemas (`criterion_id`, `passed`,
-`evidence`, `failures`), and the offline `exclude-dependencies.yaml` rule-grader
-smoke check from `alibaba/skill-up`, commit
+Weyra uses the following parts of `alibaba/skill-up` at commit
 `4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f`:
-- `plugins/codex-skill-up/scripts/observer.py` (adapted in `weyra/skill_replay.py`)
-- `internal/judge/agent_judge.go` (criterion protocol adapted to Weyra's order-swapped
-  pairwise judge in `weyra/skill_judge.py`; not a verbatim port of the single-arm Go runtime)
-- `examples/code-stats/evals/cases/exclude-dependencies.yaml` (read directly by the
-  upstream Go rule judge through `benchmarks/skills_eval/skill_up_smoke_test.go`)
+
+| Upstream source | Weyra usage |
+| --- | --- |
+| `plugins/codex-skill-up/scripts/observer.py` | `REDACTION_RULES`, `redact()` and `assign_observation_id()` are copied in `weyra/_skill_up_observer.py`. Weyra retains additional credential patterns. |
+| `observer.py`, `candidate_case()` | The case ID, description and prompt generation are adapted in `candidate_case_fields()` for an observation from Weyra's Session and a JSON draft. Weyra's own `ReplayCapture`, draft storage, approval locks and manifest registration supply inputs and maintain the approval record. |
+| `internal/judge/agent_judge.go` | The named Boolean criterion protocol is adapted to Weyra's order-swapped pairwise judge in `weyra/skill_judge.py`. |
+| `examples/code-stats/evals/cases/exclude-dependencies.yaml` | The upstream Go rule judge reads the fixture directly for the offline smoke check in `benchmarks/skills_eval/skill_up_smoke_test.go`. |
+
 Source: https://github.com/alibaba/skill-up/tree/4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f
-License: Apache License 2.0 (see upstream repository `LICENSE`).
+License: Apache License 2.0, included in `weyra/SKILL_UP_LICENSE.txt`.
 
 
 ## SkillLearnBench (Offline Evaluation Adapter Reference)

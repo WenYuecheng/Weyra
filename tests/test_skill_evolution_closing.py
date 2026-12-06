@@ -19,7 +19,7 @@ from benchmarks.skills_eval.public_adapters import (
     summarize_e2e_paired_trials,
 )
 from weyra.agent import Agent
-from weyra.contracts import ModelInfo, ModelResponse, Usage
+from weyra.contracts import ModelInfo, ModelResponse, ToolCall, Usage
 from weyra.core.state import Budget
 from weyra.model_runtime import ModelRuntime, ProviderRegistry, ScriptedProvider
 from weyra.skill_evolution import EvolutionStore
@@ -179,7 +179,10 @@ def test_issue1_current_feedback_defers_with_zero_validation_until_replay_approv
 # 2. Repro Issue 2: Ordinary follow-up ("谢谢" -> discard) must NOT save draft
 # ---------------------------------------------------------------------------
 
-def test_issue2_discard_and_non_replayable_do_not_save_drafts(tmp_path):
+@pytest.mark.parametrize("capture_failure", [
+    "unsupported_tool:run_shell", "context_not_replayable", "missing_replay_snapshot",
+])
+def test_discard_skips_drafts_but_incomplete_capture_keeps_feedback(tmp_path, capture_failure):
     _write_skill(tmp_path, "writer", "Baseline instructions.")
     store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
     manifest = tmp_path / "cases.json"
@@ -208,10 +211,16 @@ def test_issue2_discard_and_non_replayable_do_not_save_drafts(tmp_path):
             assert res_thanks["status"] == "discarded"
             assert store.drafts.list() == []
 
-            # Non-replayable turn (unsupported tool) also must NOT save an active pending draft.
-            non_replayable = _replay_evidence("turn-shell", feedback="Fix script.")
-            non_replayable["replay"]["complete"] = False
-            non_replayable["replay"]["reason"] = "unsupported_tool:run_shell"
+            secret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature123"
+            fallback_secret = "skippedCamelCase123"
+            non_replayable = _replay_evidence(
+                "turn-feedback", feedback=f"Fix script. {secret} accessToken={fallback_secret}",
+            )
+            if capture_failure == "missing_replay_snapshot":
+                non_replayable.pop("replay")
+            else:
+                non_replayable["replay"].update(complete=False, reason=capture_failure)
+            before = manifest.read_bytes()
             res_nr = await store.maintain(
                 non_replayable,
                 propose_apply,
@@ -219,8 +228,18 @@ def test_issue2_discard_and_non_replayable_do_not_save_drafts(tmp_path):
                 validation_gate=gate,
             )
             assert res_nr["status"] == "deferred"
-            assert res_nr["reason"] == "unsupported_tool:run_shell"
-            assert store.drafts.list() == []
+            assert res_nr["reason"] == "current_replay_not_approved"
+            draft = store.drafts.get(res_nr["replay_draft_id"])
+            assert draft["reason"] == capture_failure
+            assert draft["replayable"] is False
+            assert draft["source_turn_id"] == "turn-feedback"
+            assert draft["observation_id"].startswith("obs_")
+            assert draft["case"]["files"] == {}
+            assert draft["feedback_summary"].startswith("Fix script. [REDACTED]")
+            assert fallback_secret not in draft["feedback_summary"]
+            assert secret not in (store.root / "evidence.jsonl").read_text(encoding="utf-8")
+            assert fallback_secret not in (store.root / "evidence.jsonl").read_text(encoding="utf-8")
+            assert manifest.read_bytes() == before
         finally:
             await rt.close()
 
@@ -349,7 +368,10 @@ def test_issue4_legacy_callback_and_windowless_report_blocked_at_all_publication
 #    drift/tamper/interrupted-approval rejection)
 # ---------------------------------------------------------------------------
 
-def test_resume_requires_actual_replay_repair_zero_optimizer_and_is_idempotent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reconstruct", [False, True])
+def test_resume_requires_actual_replay_repair_zero_optimizer_and_is_idempotent(
+    tmp_path, monkeypatch, reconstruct,
+):
     import os
 
     import weyra.skill_evolution as evolution
@@ -359,7 +381,9 @@ def test_resume_requires_actual_replay_repair_zero_optimizer_and_is_idempotent(t
     store = EvolutionStore(skills)
     old = skills.load("writer")
     manifest = tmp_path / "cases.json"
-    manifest.write_text(json.dumps({"cases": [_scoped_case("v1", "writer")]}), encoding="utf-8")
+    manifest.write_text(json.dumps({"cases": [
+        _scoped_case("v1", "writer", files={"./in.txt": "ID-1 | ACTIVE"}),
+    ]}), encoding="utf-8")
     rt, _, _ = _offline_runtime()
     gate = SkillValidationGate(rt, Budget(), manifest)
 
@@ -378,8 +402,11 @@ def test_resume_requires_actual_replay_repair_zero_optimizer_and_is_idempotent(t
     async def run():
         try:
             # Step 1: Prepare candidate (1 optimizer call, 0 validation calls)
+            evidence = _replay_evidence("turn-r1")
+            if reconstruct:
+                evidence["replay"].update(complete=False, reason="unsupported_tool:run_shell")
             prep = await store.maintain(
-                _replay_evidence("turn-r1"),
+                evidence,
                 propose,
                 permission_mode="acceptEdits",
                 validation_gate=gate,
@@ -395,10 +422,34 @@ def test_resume_requires_actual_replay_repair_zero_optimizer_and_is_idempotent(t
             assert pre_resume["reason"] == "current_replay_not_approved"
 
             # Step 3: Maintainer approves draft via ReplayDraftStore.approve() (0 model calls)
-            approved = store.drafts.approve(
-                draft_id, manifest, split="development", role="affected", expected_artifacts={"out.txt": "ok"}
-            )
+            before = manifest.read_bytes()
+            pending = store.drafts.get(draft_id)
+            options = {"expected_artifacts": {"out.txt": "ok"}}
+            if reconstruct:
+                with pytest.raises(ValueError, match="reconstruction"):
+                    store.drafts.approve(draft_id, manifest, **options)
+                independent = _scoped_case("v1", "writer")
+                duplicate = {"prompt": independent["prompt"], "files": independent["files"]}
+                with pytest.raises(ValueError, match="overlaps validation case v1"):
+                    store.drafts.approve(draft_id, manifest, reconstruction=duplicate, **options)
+                unsafe = {"prompt": "Generate out.txt.", "files": {"../data.txt": "raw=1"}}
+                with pytest.raises(ValueError, match="path"):
+                    store.drafts.approve(draft_id, manifest, reconstruction=unsafe, **options)
+                collision = {"prompt": "Generate out.txt.", "files": {"a": "file", "a/b": "child"}}
+                with pytest.raises(ValueError, match="path"):
+                    store.drafts.approve(draft_id, manifest, reconstruction=collision, **options)
+                reconstruction = {"prompt": "Generate out.txt from data.txt.", "files": {"data.txt": "raw=1"}}
+                with pytest.raises(ValueError, match="acceptance criteria"):
+                    store.drafts.approve(draft_id, manifest, reconstruction=reconstruction)
+                assert manifest.read_bytes() == before
+                assert store.drafts.get(draft_id) == pending
+                options["reconstruction"] = reconstruction
+            approved = store.drafts.approve(draft_id, manifest, **options)
             assert approved["status"] == "registered"
+            assert approved["case"]["replay_kind"] == ("reconstructed" if reconstruct else "captured")
+            assert approved["case"]["source_turn_id"] == "turn-r1"
+            assert approved["draft"]["prepared_candidate"] == pending["prepared_candidate"]
+            assert store.drafts.approve(draft_id, manifest, **options)["status"] == "duplicate"
 
             # Step 4a: If OLD already passes the current replay case, resume MUST DEFER!
             async def exec_old_already_passes(snap, case, context=None):
@@ -803,7 +854,7 @@ def test_foreground_agent_followup_thanks_and_correction_then_cli_resume(tmp_pat
 # 8. Closing review regressions (3 P0 + 2 P1 + 1 P2)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("revoke_action", ["reject_draft", "archive_case"])
+@pytest.mark.parametrize("revoke_action", ["reject_draft", "archive_case", "development_overlap"])
 def test_p0_approval_revoked_or_case_archived_during_validation_blocks_publish(
     tmp_path, monkeypatch, revoke_action
 ):
@@ -844,18 +895,165 @@ def test_p0_approval_revoked_or_case_archived_during_validation_blocks_publish(
                 # Mutate state AFTER validation passed and BEFORE _commit() acquires .publish.lock!
                 if revoke_action == "reject_draft":
                     store.drafts.set_status(draft_id, "rejected")
-                else:
+                elif revoke_action == "archive_case":
                     archive_manifest_case(manifest, draft_id)
+                else:
+                    data = json.loads(manifest.read_bytes())
+                    original = data["cases"][0]
+                    data["cases"].append({**original, "id": "late-dev", "split": "development", "archived": True})
+                    manifest.write_text(json.dumps(data), encoding="utf-8")
                 return report
 
             monkeypatch.setattr(gate, "_execute_case", exec_ok)
             monkeypatch.setattr(gate, "evaluate", eval_then_revoke)
             res = await store.resume_draft(draft_id, gate, permission_mode="acceptEdits")
             assert res["status"] != "updated"
+            if revoke_action == "development_overlap":
+                assert "validation_development_overlap" in res["reason"]
+                assert "v1" in res["reason"] and "late-dev" in res["reason"]
             assert skills.load("writer") == old
             assert skills.load("writer").version == "1.0.0"
         finally:
             await rt.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_historical_development_overlap_is_deferred_before_optimizer(tmp_path, archived):
+    _write_skill(tmp_path, "writer", "Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    validation = _scoped_case("v1", "writer", role="protected", files={"./in.txt": "ID-1 | ACTIVE"})
+    history = {
+        **validation, "id": "history", "split": "development", "archived": archived,
+        "files": {"in.txt": "ID-1 | ACTIVE"},
+    }
+    history["task"] = "  " + history.pop("prompt") + "  "
+    rt, _, _ = _offline_runtime()
+    gate = SkillValidationGate(rt, Budget(), {"cases": [
+        _scoped_case("v2", "writer"), validation, history,
+        _scoped_case("other", "other", split="development", prompt=validation["prompt"]),
+    ]})
+    eligible = gate.resolve_plan(None)
+    assert eligible.reason == "validation_development_overlap:v1/history"
+
+    unrelated = SkillValidationGate(rt, Budget(), {"cases": [
+        *gate.cases, _scoped_case("new", "future-skill"),
+    ]})
+    assert [case["id"] for case in unrelated.resolve_plan(None).cases] == ["new"]
+
+    async def optimize(_):
+        pytest.fail("Independent validation overlap must defer before optimization")
+
+    async def run():
+        try:
+            result = await store.maintain(
+                _replay_evidence(), optimize, permission_mode="acceptEdits", validation_gate=gate,
+            )
+            assert result["status"] == "deferred"
+            assert "validation_development_overlap" in result["reason"]
+            assert "v1" in result["reason"] and "history" in result["reason"]
+            assert "other" not in result["reason"]
+        finally:
+            await rt.close()
+
+    asyncio.run(run())
+
+
+def test_cli_reconstruction_can_retry_after_receipt_write_fails(tmp_path, monkeypatch, capsys):
+    import weyra.skill_replay as replay
+
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    manifest = tmp_path / "cases.json"
+    manifest.write_text(json.dumps({"cases": [_scoped_case("v1", "writer")]}), encoding="utf-8")
+    evidence = _replay_evidence("original-feedback")
+    evidence.pop("replay")
+    draft = build_replay_draft(tmp_path, evidence, skill_id="writer")
+    draft_path, _ = store.drafts.save(draft)
+    fixture = tmp_path / "reconstruction.json"
+    fixture.write_text(json.dumps({"prompt": "Reply with the agreed format.", "files": {}}), encoding="utf-8")
+    command = [
+        "approve", "--project", str(tmp_path), "--manifest", str(manifest),
+        "--draft-id", draft["id"], "--reconstruction-json", str(fixture),
+        "--criteria", "Reply only with the agreed format.",
+    ]
+    atomic = replay.atomic
+
+    def fail_receipt(path, data, **kwargs):
+        if path == draft_path:
+            raise OSError("simulated receipt write failure")
+        return atomic(path, data, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replay, "atomic", fail_receipt)
+        assert replay_cli_main(command) == 2
+        assert "simulated receipt write failure" in capsys.readouterr().err
+    assert store.drafts.get(draft["id"])["review"]["status"] == "pending"
+    assert replay_cli_main(command) == 0
+    approved = json.loads(capsys.readouterr().out)
+    assert approved["status"] == "duplicate"
+    assert approved["case"]["replay_kind"] == "reconstructed"
+    assert approved["case"]["source_turn_id"] == "original-feedback"
+    assert [case["id"] for case in json.loads(manifest.read_bytes())["cases"]] == ["v1", draft["id"]]
+
+
+def test_missing_capture_keeps_session_turn_and_reconstructed_task_can_publish(tmp_path, monkeypatch):
+    _write_skill(tmp_path, "writer", "Baseline.")
+    manifest = tmp_path / "cases.json"
+    manifest.write_text(json.dumps({"cases": [_scoped_case("v1", "writer")]}), encoding="utf-8")
+    responses = [ModelResponse("Original answer.", usage=Usage(10, 5))]
+    for index, output in enumerate(("wrong", "ok", "wrong", "ok")):
+        responses.extend((
+            ModelResponse("", tool_calls=(
+                ToolCall(f"write-{index}", "write_file", {"path": "out.txt", "content": output}),
+            ), usage=Usage(10, 5)),
+            ModelResponse("Finished.", usage=Usage(10, 5)),
+        ))
+    rt, main, judge = _offline_runtime(responses)
+    rt.skill_evolution = {"validation_manifest": manifest}
+    agent = Agent(
+        tmp_path, rt, permission_mode="acceptEdits", enable_memory=False, enable_evolution=True,
+    )
+    run_turn = agent._run_turn
+
+    async def run_without_capture(*args, **kwargs):
+        result = await run_turn(*args, **kwargs)
+        agent._last_replay_snapshot = None
+        return result
+
+    async def propose(_):
+        return {"action": "apply", "name": "writer", "edits": [{"op": "append", "content": "Write ok."}]}
+
+    async def run():
+        try:
+            monkeypatch.setattr(agent, "_run_turn", run_without_capture)
+            await agent.run_once("/writer Generate the project output.")
+            evidence = agent.session.latest("pending_window")
+            turn_id = agent.session.latest("turn_end")["turn_id"]
+            assert evidence["turn_id"] == turn_id
+            assert "replay" not in evidence
+            store = agent.evolution
+            gate = agent.evolution_validation_gate
+            prepared = await store.maintain(
+                {**evidence, "feedback": "Use the required format.", "feedback_source": "session_followup"},
+                propose, permission_mode="acceptEdits", validation_gate=gate,
+            )
+            assert prepared["reason"] == "current_replay_not_approved"
+            assert len(main.requests) == 1
+            draft_id = prepared["replay_draft_id"]
+            approved = store.drafts.approve(
+                draft_id, manifest,
+                reconstruction={"prompt": "Write the formatted result to out.txt.", "files": {}},
+                expected_artifacts={"out.txt": "ok"},
+            )
+            assert approved["case"]["source_turn_id"] == turn_id
+            result = await store.resume_draft(draft_id, gate, permission_mode="acceptEdits")
+            assert result["status"] == "updated", result
+            assert agent.skills.load("writer").content_hash == prepared["candidate_hash"]
+            assert len(main.requests) == 9
+            assert judge.requests == []
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 
@@ -991,6 +1189,9 @@ def test_p1_duplicate_feedback_reuse_and_seen_task_copy_in_manifest_resume_clean
                 legacy = build_replay_draft(
                     tmp_path, _replay_evidence(source_turn, feedback="Same fix"), skill_id="writer",
                 )
+                legacy["case"].pop("replay_kind")
+                for key in ("observation_id", "observation_case_id", "description"):
+                    legacy.pop(key)
                 store.drafts.save(legacy)
             if existing_draft == "failed_audit":
                 original_record = store._record

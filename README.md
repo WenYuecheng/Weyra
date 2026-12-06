@@ -10,11 +10,12 @@
 
 </div>
 
-Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和会话状态写成可查询的执行记录。这些记录也为技能更新提供证据。Agent 按需加载 `SKILL.md`，在后台生成有界补丁，再用该技能的独立回归用例决定是否发布。发布和回滚都有版本快照及审计记录。
+Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和会话状态写成可查询的执行记录。Agent 按需加载 `SKILL.md`，在后台根据反馈生成有界补丁。维护者可以核对自动采集的回放输入，也可以为多轮或外部工具任务重建回归用例。技能更新通过开发回归和独立验证后发布，发布和回滚都有版本快照及审计记录。
 
 | 已验证的能力 | 结果 |
 | --- | --- |
 | **技能级回归门禁** | 零 API 的 6 个合成场景中，旧门禁误晋升 3 次，技能级门禁误晋升 0 次。两组各晋升 1 次有效补丁。 |
+| **反馈审批与复跑** | 离线端到端回归覆盖从缺失快照到人工重建、双臂验证和原候选发布的完整流程，审批后复跑调用优化器 0 次。 |
 | **技能演进护栏** | 离线 30 轮脚本压测保留 **4/4 条专家条款**，拦截 **6 次**条款删除与 **23 次**退化或无增益提议，晋升 **1 次**有效补丁。确定性门禁产生 **0 次裁判请求**，复用 **46 条**验证结果。 |
 | **五语言编码修复** | GLM-5.3-Flash、最多两次提交，168 道最终有效配对题上 **122/168 对 110/168**，净增 **12 道**。首轮失败后的修复率为 **60.98% 对 50.41%**。 |
 | **故障恢复与治理** | **6/6 类**离线故障注入通过，覆盖技能发布中断、工具中断、并发写入、附属文件漂移、审批策略变化和重启后预算恢复。 |
@@ -33,7 +34,7 @@ flowchart LR
     agent --> tools["工具管道<br/>参数校验 · 权限审批 · 执行"]
     agent --> state["SQLite 会话<br/>事件 · 检查点 · 领域投影"]
     agent --> memory["项目记忆<br/>Markdown · 召回 · 证据溯源"]
-    state --> evolution["后台技能维护<br/>有界补丁 · 验证 · 版本发布"]
+    state --> evolution["后台技能维护<br/>有界补丁 · 反馈审批 · 独立验证"]
     evolution --> skills["SKILL.md 技能库"]
     skills --> agent
     classDef entry fill:#e8eefb,stroke:#48659a,color:#102441
@@ -86,7 +87,9 @@ weyra --project . --ui tui
 weyra "阅读项目并总结核心执行链路" --project .
 ```
 
-将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护需要具备编辑权限的会话与项目内固定清单。清单里的每条用例需声明 `skill_id`、`role`、`split`。会话回放经审核可加入 `development`，正式晋升依据独立的 `validation`。配置与清单示例见[运行与复现](docs/skill-evolution.md#运行与复现)、[路由模板](weyra.example.toml)和[环境变量模板](.env.example)。
+将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护需要具备编辑权限的会话与项目内固定清单。清单里的每条用例需声明 `skill_id`、`role`、`split`。反馈用例经审批后进入 `development`，正式晋升还须通过独立的 `validation`。
+
+用 `python -m weyra.skill_replay list --status pending` 查看待审反馈。原任务缺少可回放输入时，用 `approve --reconstruction-json PATH` 提交独立任务和固定输入，并附上明确的验收标准。审批后用相同草稿 ID 执行 `resume`。 [完整命令与清单示例](docs/skill-evolution.md#运行与复现) · [路由模板](weyra.example.toml) · [环境变量模板](.env.example)
 
 可以独立运行 `python -m weyra.skilldiff_offline`，用 `main` 和显式 `skill_judge` 路由生成专家条款标注预览。缓存支持续跑。添加 `--apply` 后，先检查目标技能是否有可用的独立验收用例，再运行识别和发布验证。[命令与试点记录](docs/skill-evolution.md#离线-skilldiff-先验识别)
 

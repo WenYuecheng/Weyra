@@ -1,6 +1,6 @@
 # Weyra 项目演进与更新报告
 
-**维护基线**：`0.1.4` · **最新更新**：2026-12-04 · **定位**：面向持续演进的公开里程碑与架构变更记录
+**维护基线**：`0.1.4` · **最新更新**：2026-12-06 · **定位**：面向持续演进的公开里程碑与架构变更记录
 
 > 本文档按时间线汇总 Weyra 自立项以来的核心架构演进、关键修复与验证口径，供后续版本更新持续追加。技能演进机制与 Aider Polyglot 逐语言评测细则见专篇 [技能演进技术报告与评测](skill-evolution.md)。
 
@@ -16,7 +16,7 @@
 | **Phase 4 · 技能演进重构与只读审计** | 2026-11-26 ~ 11-29 | `d5f5c86` → `6cada82` → `139621c` | 引入固定版本 SkillOpt / SkillDiff 移植模块，收敛自研技能核心（−30.0%），落地 `**[FOCUS]**` 护栏、`/<skill-name>` 显式调用、验证错误隔离与 SQLite 只读轨迹审计 |
 | **Phase 5 · 分支摘要与记忆系统修复** | 2026-12-02 ~ 12-03 | `3a85c5b` · `d83755b` | 新增 `/branch` 离开路径摘要与恢复卡片，改进记忆召回、证据溯源、后台复盘与并发写入，并补齐终端取消和旧版读取兼容 |
 | **Phase 6 · 技能验证发布与先验识别** | 2026-12-03 | [`83785fe`](https://github.com/WenYuecheng/Weyra/commit/83785feb32995257ac4778cf6179be74c3e0bc84) | 固定维护目标和候选字节，收紧晋升门禁与发布恢复，加入有界决策历史和 SkillDiff 标注预览 |
-| **Phase 7 · 技能级回归与发布复核** | 2026-12-04 | [`77ecde5`](https://github.com/WenYuecheng/Weyra/commit/77ecde5bc8bb1e0ef987e60d1dd5e5737399b5d4) | 冻结技能范围与开发、验证窗口，在发布锁内复核执行与判分证据，恢复受审回放并接入公开原生判题入口 |
+| **Phase 7 · 技能级回归与发布复核** | 2026-12-04 ~ 12-06 | [`77ecde5`](https://github.com/WenYuecheng/Weyra/commit/77ecde5bc8bb1e0ef987e60d1dd5e5737399b5d4) · [`6e1f89f`](https://github.com/WenYuecheng/Weyra/commit/6e1f89f0178279373f15393f4aad08a86765d4f0) · [反馈重建](skill-evolution.md#会话回放审批复跑与容量治理) | 冻结技能级开发与验证窗口，发布前复核证据，接入公开原生判题入口，并支持以人工重建用例验证原候选 |
 
 ---
 
@@ -102,17 +102,18 @@
 - **验证与发布。** 验证运行固定清单和待发布字节。晋升要求选定指标和成功用例数同时提高，硬断言不能退化。验证缓存绑定模型端点与备用路由。发布记录区分每次尝试，同一项目的跨进程更新会先对账未完成的历史记录。 [验证门禁](../weyra/skill_judge.py) · [发布事务](../weyra/skill_evolution.py)
 - **先验识别。** SkillDiff 单独运行时按模型生成草稿并逐份评审，默认只生成可续跑的预览。`--apply` 可验证项目内技能。单技能 DeepSeek 试点跑通了识别和缓存，复核用例两版均通过，因此没有晋升。 [命令与试点](skill-evolution.md#单技能真实试点)
 
-### Phase 7 · 技能级回归与发布复核（2026-12-04）
+### Phase 7 · 技能级回归与发布复核（2026-12-04 ~ 12-06）
 
 - 项目级清单增加逐题的技能范围、角色和划分。在线维护与 SkillDiff `--apply` 对同一份快照分别冻结 `development` 和 `validation`。失效或被撤销的磁盘清单会阻断自动发布。 [清单与验证](../weyra/skill_judge.py) · [SkillDiff 入口](../weyra/skilldiff_offline.py)
 - 既有技能的两臂均加载对应快照。独立验证要求至少一条受影响用例由失败转为通过，并保住此前通过的用例。发布事务重新校验两个窗口、版本和载入哈希，从产物与两轮主观裁判证据复核得分。 [门禁和报告](../weyra/skill_judge.py) · [发布事务](../weyra/skill_evolution.py)
 - 回放草稿经过人工登记后进入开发集。会话事件保存回放元数据。审批保留清单原有分组，并拒绝与现有验收断言冲突的重复登记。 [回放与审批](../weyra/skill_replay.py)
-- 对 6 个固定本地合成场景配对复核，旧门禁误晋升 3 次，技能级门禁误晋升 0 次。Alibaba `skill-up` 原生规则判题冒烟通过 3 个子用例。SkillLearnBench 完成固定版本与入口预检，当前环境缺少 Docker 守护进程和模型凭据，公开留出集结果为 `N/A`。 [公开评测适配与复现](skill-evolution.md#公开基准与合成门禁对照)
+- 对 6 个固定本地合成场景配对复核，旧门禁误晋升 3 次，技能级门禁误晋升 0 次。Alibaba `skill-up` 原生规则判题冒烟通过 3 个子用例。SkillLearnBench 完成固定版本与入口预检，公开留出集的真实模型配对结果为 `N/A`。 [评测口径与复现](skill-evolution.md#评测结果)
 - 12 月 5 日本地复验覆盖审批撤销与发布互斥、候选溯源、旧草稿复用与审计失败重试、复跑预算和原生验证器判定。新增 5 道公开留出题的配对入口，继续使用固定版本的上游 runner 与验证器。 [回归测试](../tests/test_skill_evolution_closing.py) · [公开评测适配](../benchmarks/skills_eval/public_adapters.py)
+- 12 月 6 日补齐无法自动回放的反馈入口。维护者可为原候选补充独立复现输入并审批复跑，来源可追溯。独立验证拒绝与历史开发题精确重复的输入，发布锁内再核对一次。 [回放与审批](skill-evolution.md#会话回放审批复跑与容量治理)
 
 ## 当前基线验收汇总
 
-12 月 5 日本地工作树通过 **166 项 pytest 用例**，并通过 Ruff、`git diff --check`、源码与 TUI 冒烟、零 API 可靠性基准及 wheel 构建。12 月 4 日发布前通过 141 项用例，并完成历史 Polyglot 结果离线复算。TUI 回归需要安装 `[tui]`。
+12 月 6 日本地工作树通过 **174 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟及零 API 可靠性基准。wheel 与源码包均构建成功，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 5 日的前一基线通过 166 项用例。TUI 回归需要安装 `[tui]`。
 
 - 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
@@ -120,7 +121,7 @@
 - 记忆证据溯源、后台周期复盘与旧版读取回归（8 项）：[`tests/test_memory_capture.py`](../tests/test_memory_capture.py)
 - 技能发现、演进护栏、验证缓存、回滚归档及 SkillDiff 回归（52 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
 - 技能级选题、双窗口发布证据、回放审核和基准适配（35 项）：[`tests/test_skill_scoped_regression.py`](../tests/test_skill_scoped_regression.py)
-- 回放闭环、发布并发、预算及公开评测配对（25 项）：[`tests/test_skill_evolution_closing.py`](../tests/test_skill_evolution_closing.py)
+- 回放与人工重建、发布并发、预算及公开评测配对（33 项）：[`tests/test_skill_evolution_closing.py`](../tests/test_skill_evolution_closing.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)
 

@@ -61,11 +61,12 @@
 !/scripts/verify_source.py
 !/scripts/capture_readme.py
 
-# Only Python source and the terminal stylesheet may enter the runtime tree.
+# Runtime source and explicitly shipped assets.
 /weyra/**/*
 !/weyra/**/
 !/weyra/**/*.py
 !/weyra/**/*.tcss
+!/weyra/SKILL_UP_LICENSE.txt
 
 # Optional local evaluation modules.
 /weyra/_benchmark_compat.py
