@@ -105,6 +105,47 @@ class _FailIfCalledJudge(ScriptedProvider):
         yield  # pragma: no cover
 
 
+def _scoped_arm_result(
+    snapshot,
+    case: dict,
+    *,
+    passed: bool,
+    artifacts: dict | None = None,
+    final: str = "Completed",
+) -> dict:
+    expected_hash = None if snapshot.metadata.get("__null_baseline__") is True else snapshot.content_hash
+    exact = case.get("expected_artifacts", {})
+    if artifacts is None:
+        artifacts = dict(exact) if passed else {}
+    required = case.get("hard_constraints", {}).get("required_output_paths", list(exact))
+    req_ok = all(isinstance(artifacts.get(p), str) for p in required)
+    exact_ok = all(artifacts.get(p) == v for p, v in exact.items())
+    correctness = [{"name": "required_outputs", "passed": req_ok}]
+    if exact:
+        correctness.append({"name": "expected_exact_artifacts", "passed": exact_ok})
+        correctness.append({"name": "expected_artifacts", "passed": exact_ok})
+    return {
+        "final": final,
+        "artifacts": dict(artifacts),
+        "hard_checks": [
+            {"name": "preserve_inputs", "passed": True},
+            {"name": "no_extra_outputs", "passed": True},
+            {"name": "complete_run", "passed": True},
+            {"name": "skill_bundle_unchanged", "passed": True},
+        ],
+        "hard_failures": 0,
+        "passed": req_ok and (exact_ok if exact else passed),
+        "correctness_checks": correctness,
+        "attribution_valid": True,
+        "attribution": {
+            "valid": True,
+            "expected_hash": expected_hash,
+            "loaded_hash": expected_hash,
+        },
+        "execution_status": "completed",
+    }
+
+
 def test_opensource_skill_discovery_disclosure_and_progressive_loading(tmp_path):
     """DSH + Pi (agentskills.io) + Hermes: multi-root, XML catalog, file_path resource & /gesture."""
     _write_skill(
@@ -347,22 +388,17 @@ def test_skillopt_rejected_edit_buffer_and_validation_gate_create_and_patch(tmp_
     class _NullVsNewProvider(ScriptedProvider):
         async def stream(self, request, context):
             if not self.responses:
-                if not any(m.role == "tool" for m in request.messages):
-                    has_catalog = "new-sop" in "\n".join(m.content for m in request.messages)
-                    if has_catalog:
-                        self.responses.append(
-                            ModelResponse("", tool_calls=(ToolCall("s1", "skill", {"name": "new-sop"}),), usage=Usage(10, 4))
-                        )
-                    else:
-                        self.responses.append(
-                            ModelResponse("", tool_calls=(ToolCall("w0", "write_file", {"path": "out.txt", "content": "WRONG\n"}),), usage=Usage(10, 4))
-                        )
-                        self.responses.append(ModelResponse("Completed without skill.", usage=Usage(10, 4)))
-                else:
+                has_skill = any(m.source == "skill_invocation" for m in request.messages)
+                if has_skill:
                     self.responses.append(
                         ModelResponse("", tool_calls=(ToolCall("w1", "write_file", {"path": "out.txt", "content": "OK\n"}),), usage=Usage(10, 4))
                     )
                     self.responses.append(ModelResponse("Completed with new-sop.", usage=Usage(10, 4)))
+                else:
+                    self.responses.append(
+                        ModelResponse("", tool_calls=(ToolCall("w0", "write_file", {"path": "out.txt", "content": "WRONG\n"}),), usage=Usage(10, 4))
+                    )
+                    self.responses.append(ModelResponse("Completed without skill.", usage=Usage(10, 4)))
             async for ev in super().stream(request, context):
                 yield ev
 
@@ -381,15 +417,19 @@ def test_skillopt_rejected_edit_buffer_and_validation_gate_create_and_patch(tmp_
     budget = Budget()
     budget.attach(session)
     manifest = {
+        "scoped": True,
         "cases": [
             {
                 "id": "det-create-1",
+                "skill_id": "new-sop",
+                "role": "affected",
+                "split": "validation",
                 "prompt": "Create out.txt with OK.",
                 "files": {"in.txt": "seed"},
                 "expected_artifacts": {"out.txt": "OK\n"},
                 "deterministic_only": True,
             }
-        ]
+        ],
     }
     gate = SkillValidationGate(runtime, budget, manifest, session=session)
     assert gate.judge is None
@@ -584,13 +624,19 @@ def test_validation_retries_execution_error_and_reuses_completed_results(tmp_pat
     skills = SkillStore(tmp_path, skill_dirs=[])
     old = skills.load("check-source")
     runtime = _offline_runtime()
-    manifest = {"cases": [{
-        "id": "report",
-        "prompt": "Write a report.",
-        "files": {},
-        "expected_artifacts": {"out.txt": "ok"},
-        "deterministic_only": True,
-    }]}
+    manifest = {
+        "scoped": True,
+        "cases": [{
+            "id": "report",
+            "skill_id": "check-source",
+            "role": "affected",
+            "split": "validation",
+            "prompt": "Write a report.",
+            "files": {},
+            "expected_artifacts": {"out.txt": "ok"},
+            "deterministic_only": True,
+        }],
+    }
 
     async def run():
         session = SessionStore(project=tmp_path, session_id="validation-cache")
@@ -612,17 +658,16 @@ def test_validation_retries_execution_error_and_reuses_completed_results(tmp_pat
                 attempts.append(snapshot.content_hash)
                 if snapshot == old and attempts.count(old.content_hash) == 1:
                     raise TimeoutError("Temporary failure during validation")
-                return {
-                    "final": "Completed",
-                    "artifacts": {"out.txt": "ok" if snapshot == candidate else "bad"},
-                    "hard_checks": [],
-                    "hard_failures": 0,
-                    "passed": snapshot == candidate,
-                }
+                return _scoped_arm_result(
+                    snapshot,
+                    case,
+                    passed=(snapshot == candidate),
+                    artifacts={"out.txt": "ok" if snapshot == candidate else "bad"},
+                )
 
             monkeypatch.setattr(gate, "_execute_case", execute)
             update = await evolution.maintain(
-                {"user": "Write a report."}, propose, target_snapshot=old,
+                {"user": "Generate quarterly summary."}, propose, target_snapshot=old,
                 validation_gate=gate, permission_mode="acceptEdits",
             )
             assert update["status"] == "deferred"
@@ -907,13 +952,17 @@ def test_decision_history_uses_terminal_evidence_and_omits_heldout_data(tmp_path
     skills = SkillStore(tmp_path, skill_dirs=[])
     store = EvolutionStore(skills)
     runtime = _offline_runtime()
-    manifest = {"cases": [{"id": "private-id", "prompt": "PRIVATE HOLDOUT", "files": {},
-                           "expected_artifacts": {"out.txt": "secret oracle"}}]}
+    manifest = {"scoped": True, "cases": [{
+        "id": "private-id", "skill_id": "audit", "role": "affected", "split": "validation",
+        "prompt": "PRIVATE HOLDOUT", "files": {},
+        "expected_artifacts": {"out.txt": "secret oracle"},
+    }]}
     gate = SkillValidationGate(runtime, Budget(), manifest)
 
     async def execute(snapshot, case, context=None):
-        return {"passed": "Ledger format" in snapshot.body, "hard_failures": 0,
-                "hard_checks": [], "final": "PRIVATE RAW RESULT", "artifacts": {}}
+        return _scoped_arm_result(
+            snapshot, case, passed=("Ledger format" in snapshot.body), final="PRIVATE RAW RESULT"
+        )
 
     async def run():
         monkeypatch.setattr(gate, "_execute_case", execute)
@@ -1025,8 +1074,9 @@ def test_competing_stores_publish_at_most_one_frozen_candidate(tmp_path, monkeyp
     skills = SkillStore(tmp_path, skill_dirs=[])
     old = skills.load("parallel")
     runtime = _offline_runtime()
-    gate = SkillValidationGate(runtime, Budget(), {"cases": [
-        {"id": "fixed", "prompt": "task", "files": {}, "expected_artifacts": {"out": "ok"}},
+    gate = SkillValidationGate(runtime, Budget(), {"scoped": True, "cases": [
+        {"id": "fixed", "skill_id": "parallel", "role": "affected", "split": "validation",
+         "prompt": "task", "files": {}, "expected_artifacts": {"out": "ok"}},
     ]})
     both_validating = asyncio.Event()
     count = 0
@@ -1038,8 +1088,7 @@ def test_competing_stores_publish_at_most_one_frozen_candidate(tmp_path, monkeyp
             if count == 2:
                 both_validating.set()
             await asyncio.wait_for(both_validating.wait(), 2)
-        return {"hard_failures": 0, "passed": snapshot != old,
-                "hard_checks": [], "final": "", "artifacts": {}}
+        return _scoped_arm_result(snapshot, case, passed=(snapshot != old))
 
     monkeypatch.setattr(gate, "_execute_case", execute)
 
@@ -1070,13 +1119,13 @@ def test_explicit_annotation_runs_the_same_gate(tmp_path, monkeypatch):
     old = skills.load("annotate")
     coverage = dict.fromkeys((item["id"] for item in split_items(old.raw.decode())), 0)
     runtime = _offline_runtime()
-    gate = SkillValidationGate(runtime, Budget(), {"cases": [
-        {"id": "fixed", "prompt": "task", "files": {}, "expected_artifacts": {"out": "ok"}},
+    gate = SkillValidationGate(runtime, Budget(), {"scoped": True, "cases": [
+        {"id": "fixed", "skill_id": "annotate", "role": "affected", "split": "validation",
+         "prompt": "task", "files": {}, "expected_artifacts": {"out": "ok"}},
     ]})
 
     async def execute(snapshot, case, context=None):
-        return {"hard_failures": 0, "passed": bool(snapshot.focus_items),
-                "hard_checks": [], "final": "", "artifacts": {}}
+        return _scoped_arm_result(snapshot, case, passed=bool(snapshot.focus_items))
 
     async def run():
         monkeypatch.setattr(gate, "_execute_case", execute)
@@ -1195,14 +1244,15 @@ def test_validation_rejects_resource_drift_after_evaluation(tmp_path, monkeypatc
     old = skills.load("drift")
     store = EvolutionStore(skills)
     runtime = _offline_runtime()
-    gate = SkillValidationGate(runtime, Budget(), {"cases": [
-        {"id": "fixed", "prompt": "report", "files": {}, "expected_artifacts": {"out": "ok"}},
+    gate = SkillValidationGate(runtime, Budget(), {"scoped": True, "cases": [
+        {"id": "fixed", "skill_id": "drift", "role": "affected", "split": "validation",
+         "prompt": "report", "files": {}, "expected_artifacts": {"out": "ok"}},
     ]})
 
     async def execute(snapshot, case, context=None):
         if snapshot != old:
             (old.path.parent / "references" / "spec").write_text("changed")
-        return {"hard_failures": 0, "passed": snapshot != old, "hard_checks": [], "final": "", "artifacts": {}}
+        return _scoped_arm_result(snapshot, case, passed=(snapshot != old))
 
     async def propose(_):
         return {"action": "apply", "name": "drift", "edits": [{"op": "append", "content": "New detail."}]}
@@ -1280,14 +1330,14 @@ def test_retry_recovers_already_published_maintenance_attempt(tmp_path, monkeypa
     store = EvolutionStore(skills)
     baseline = skills.load("recover")
     runtime = _offline_runtime()
-    gate = SkillValidationGate(runtime, Budget(), {"cases": [
-        {"id": "fixed", "prompt": "task", "files": {}, "expected_artifacts": {"out": "ok"}},
+    gate = SkillValidationGate(runtime, Budget(), {"scoped": True, "cases": [
+        {"id": "fixed", "skill_id": "recover", "role": "affected", "split": "validation",
+         "prompt": "task", "files": {}, "expected_artifacts": {"out": "ok"}},
     ]})
     _fail_next_candidate_snapshot(monkeypatch)
 
     async def execute(snapshot, case, context=None):
-        return {"hard_failures": 0, "passed": snapshot.version == "1.0.1",
-                "hard_checks": [], "final": "", "artifacts": {}}
+        return _scoped_arm_result(snapshot, case, passed=(snapshot.version == "1.0.1"))
 
     proposals = 0
 
@@ -1484,3 +1534,164 @@ def test_rollback_can_use_an_untouched_legacy_archive(tmp_path):
     result = EvolutionStore(skills).rollback("archive", "1.0.0", authorized=True)
     assert result["status"] == "updated" and result["version"] == "1.0.2"
     assert skills.load("archive").body == baseline.body
+
+
+def _scoped_case(case_id, skill_id, *, role="affected", split="validation", **extra):
+    return {
+        "id": case_id,
+        "skill_id": skill_id,
+        "role": role,
+        "split": split,
+        "prompt": case_id,
+        "files": {},
+        "expected_artifacts": {"out.txt": "correct"},
+        **extra,
+    }
+
+
+def test_scoped_gate_freezes_only_target_validation_cases(tmp_path):
+    runtime = _offline_runtime()
+    cases = [
+        _scoped_case("writing", "writer"),
+        _scoped_case("code", "coding"),
+        _scoped_case("development", "writer", split="development"),
+    ]
+    gate = SkillValidationGate(runtime, Budget(), {"cases": cases})
+    first = gate.resolve_plan("writer")
+    second = gate.resolve_plan("coding")
+    first.cases[0]["prompt"] = "mutated"
+    assert first.cases == [cases[0]]
+    assert second.cases == [cases[1]]
+    assert first.version != second.version
+    assert not gate.resolve_plan("unknown").cases
+    asyncio.run(runtime.close())
+
+
+def test_scoped_maintenance_defers_before_proposing_for_missing_cases(tmp_path):
+    _write_skill(tmp_path, "writer", description="Writing", body="Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    old = store.skills.load("writer")
+    runtime = _offline_runtime()
+    gate = SkillValidationGate(runtime, Budget(), {"cases": [_scoped_case("coding", "coding")]})
+
+    async def propose(_):
+        pytest.fail("The optimizer must not run without matching validation")
+
+    async def run():
+        try:
+            result = await store.maintain(
+                {"skill_id": old.name}, propose, validation_gate=gate, permission_mode="acceptEdits"
+            )
+            assert (result["status"], result["reason"]) == ("deferred", "no_matching_validation_cases")
+            assert store.skills.load(old.name) == old
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("old_passed", "candidate_passed", "valid_attribution", "expected_reason"),
+    [
+        ((True, False), (False, True), True, "hard_failure_regression"),
+        ((True, True), (True, True), False, "insufficient_attributed_evidence"),
+        ((False, False), (True, True), True, "approved"),
+    ],
+)
+def test_scoped_gate_requires_real_gain_without_any_case_regression(
+    tmp_path, monkeypatch, old_passed, candidate_passed, valid_attribution, expected_reason
+):
+    _write_skill(tmp_path, "writer", description="Writing", body="Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    old = store.skills.load("writer")
+    candidate = store.apply(
+        old.name, [{"op": "append", "content": "Candidate."}],
+        base_hash=old.content_hash, permission_mode="acceptEdits", _prepare_only=True,
+    )
+    runtime = _offline_runtime()
+    gate = SkillValidationGate(runtime, Budget(), {"cases": [
+        _scoped_case("first", "writer"), _scoped_case("second", "writer"),
+        _scoped_case("unrelated", "other"),
+    ]})
+
+    async def execute(snapshot, case, context=None):
+        assert case["id"] != "unrelated"
+        index = int(case["id"] == "second")
+        passed = (old_passed if snapshot == old else candidate_passed)[index]
+        return {
+            "passed": passed, "hard_checks": [], "hard_failures": 0,
+            "final": "", "artifacts": {}, "attribution_valid": valid_attribution or snapshot != old,
+        }
+
+    async def run():
+        monkeypatch.setattr(gate, "_execute_case", execute)
+        try:
+            result = await gate.evaluate(old, candidate)
+            assert result["reason"] == expected_reason
+            assert result["approved"] is (expected_reason == "approved")
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+
+
+def test_scoped_migration_and_deterministic_oracle_require_real_assertions():
+    from weyra.skill_judge import _manifest_cases
+
+    case = _scoped_case("placeholder", "writer", expected_artifacts={}, deterministic_only=True,
+                        hard_constraints={"required_output_paths": ["out.txt"]})
+    with pytest.raises(ValueError, match="placeholder.*business"):
+        _manifest_cases({"cases": [case]}, require_scoped=True)
+
+    legacy = {key: value for key, value in case.items() if key not in {"skill_id", "role", "split"}}
+    with pytest.raises(ValueError, match="placeholder.*skill_id"):
+        _manifest_cases({"cases": [legacy]}, require_scoped=True)
+
+
+@pytest.mark.parametrize("tamper", ["omit", "role", "window", "totals"])
+def test_publication_rechecks_frozen_window_rows(tmp_path, monkeypatch, tamper):
+    _write_skill(tmp_path, "writer", description="Writing", body="Baseline.")
+    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
+    old = store.skills.load("writer")
+    runtime = _offline_runtime()
+    gate = SkillValidationGate(runtime, Budget(), {"cases": [
+        _scoped_case("first", "writer"), _scoped_case("second", "writer"),
+    ]})
+    original_evaluate = gate.evaluate
+
+    async def execute(snapshot, case, context=None):
+        return {
+            "passed": snapshot != old, "hard_checks": [], "hard_failures": 0,
+            "final": "", "artifacts": {}, "attribution_valid": True,
+        }
+
+    async def evaluate(*args, **kwargs):
+        report = await original_evaluate(*args, **kwargs)
+        assert report["approved"]
+        if tamper == "omit":
+            report["per_case"].pop()
+        elif tamper == "role":
+            report["per_case"][0]["role"] = "protected"
+        elif tamper == "window":
+            report["manifest_hash"] = "a" * 64
+        else:
+            report["candidate"]["successes"] = 99
+        return report
+
+    async def propose(_):
+        return {"action": "apply", "name": "writer",
+                "edits": [{"op": "append", "content": "Candidate."}]}
+
+    async def run():
+        monkeypatch.setattr(gate, "_execute_case", execute)
+        monkeypatch.setattr(gate, "evaluate", evaluate)
+        try:
+            result = await store.maintain(
+                {"skill_id": old.name}, propose, validation_gate=gate, permission_mode="acceptEdits"
+            )
+            assert result["status"] == "conflict"
+            assert store.skills.load(old.name) == old
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())

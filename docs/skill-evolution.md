@@ -1,12 +1,12 @@
 # Weyra 技能演进技术报告与评测
 
-**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **运行机制更新** 2026-12-03
+**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **运行机制更新** 2026-12-06
 
 分支摘要、项目记忆与当前工程回归见[项目演进与更新报告](project-evolution.md)。
 
 ## 摘要
 
-持续使用的 Agent 需要吸收稳定的工作方法，也需要保住专家已写入的业务约束。Weyra 将技能使用与版本维护接入同一执行链。模型按需加载技能，后台维护从交互证据生成有界补丁，由固定用例检验收益，通过后再进行版本化发布。新版将编辑、评分和专家条款标注收敛到两组可追溯的开源实现，同时保留 Weyra 的会话、权限、预算、发布与恢复机制。离线 30 轮脚本测试保留全部 4 条专家条款，晋升 1 个改善固定验收结果的补丁，确定性验证使用 0 次裁判请求。真实模型编码能力另有 168 道五语言有效配对题的系统级结果。
+Weyra 在后台从用户反馈生成有界的技能补丁，并以该技能的独立用例校验候选版本。审核后的自动回放或人工重建用于开发预检，正式发布会再次核对用例窗口、产物、技能归因和安全检查。6 个零 API 合成场景中，误晋升从 3 次降至 0 次，两组各保留 1 次有效晋升。本文也记录 30 轮维护压力测试及 168 道五语言编码系统级配对评测。
 
 ## 技术演进
 
@@ -19,6 +19,8 @@
 | 11 月 27 日 · 统一调用与演进实现 | 引入 SkillOpt 和 SkillDiff 的固定版本实现，统一模型加载、用户显式调用、结构化编辑、验证评分与发布记录。 | [重构 `6cada82`](https://github.com/WenYuecheng/Weyra/commit/6cada822fb48d6c1e1fd0f93266c7f77ba087019) · [配置同步 `50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) |
 | 11 月 29 日 · 修正交互调用与验证缓存 | CLI 与 TUI 将行首技能调用提交为用户任务。单用例执行异常会暂停晋升，后续验证仍可复用其他已完成用例的结果。 | [修正 `139621c`](https://github.com/WenYuecheng/Weyra/commit/139621c33b2de63f3776c60481fbf75283c21b84) |
 | 12 月 3 日 · 绑定验证与待发布版本 | 维护固定目标身份和编辑预算，验证与发布共用候选文件字节，增加决策历史与可单独运行的 SkillDiff 先验识别。 | [项目演进第 6 阶段](project-evolution.md#phase-6--技能验证发布与先验识别) |
+| 12 月 4 日 · 技能级回归验证、回放绑定与容量治理 | 升级为按 `skill_id`/`role`/`split` 精确选题与冻结窗口、分离归因/业务正确性/安全断言、支持具名布尔主观合规裁判与发布锁内统一复核；前台反馈改为仅暂存候选与待审草稿，经 `python -m weyra.skill_replay` 审批后手动复跑并核验本轮实际修复；关闭程序化旧式回调与无窗口发布入口；补齐每技能 2 开发 / 4 验证 / 10 草稿（项目 100 草稿）容量上限与 SkillLearnBench 遥测/故障分类。 | [验证门禁](../weyra/skill_judge.py) · [回放与 CLI](../weyra/skill_replay.py) · [离线公开适配](../benchmarks/skills_eval/public_adapters.py) |
+| 12 月 6 日 · 人工重建反馈用例 | 采集不完整时保留带来源的脱敏草稿。维护者补充固定输入和断言，再复跑原候选。验证窗口检查同技能的历史开发输入，发布锁内再次复核。 | [交互回放与审批](#会话回放审批复跑与容量治理) · [上游源码归属](../THIRD_PARTY_NOTICES.md#alibaba-skill-up-observer-source-and-evaluation-interfaces) |
 
 ### 新旧机制对照
 
@@ -31,11 +33,11 @@
 | 验证对象 | 当前反馈任务的有界重放，加独立样本与缓存 | 保留重放，引入确定性短路和无技能创建对照 | 固定清单隔离执行，复用基于内容寻址的结果。候选评分须超过当前分数，并保持单题执行硬检查 |
 | 发布与可观测性 | 内容哈希、版本归档、乐观并发检查及恢复 | 增加故障注入、过程统计与技能采用记录 | 提案、验证和发布关联到事件 ID，保留原子替换、版本归档、恢复与显式回滚，SQLite 审计可独立运行 |
 
-以 `skills.py`、`online_skill_evolution.py`、`skill_evolution.py`、`skill_judge.py` 和旧重放模块为统计范围，Weyra 自研技能核心从 **3,386 行收敛为 2,369 行（−30.0%）**。计入 **1,041 行**固定来源的 SkillOpt / SkillDiff 移植代码后为 **3,410 行**。统计含注释与空行，以 `git show <revision>:<file> | wc -l` 计数。它说明自研职责从重复实现收敛到协议和发布编排。
+以历史快照 `2d28829` 和 `50f11f0` 的 `skills.py`、`online_skill_evolution.py`、`skill_evolution.py`、`skill_judge.py` 和旧重放模块为统计范围，重构当时的自研技能核心从 **3,386 行收敛为 2,369 行（−30.0%）**。计入 **1,041 行**固定来源的 SkillOpt / SkillDiff 移植代码后为 **3,410 行**。统计含注释与空行，以 `git show <revision>:<file> | wc -l` 计数。它说明自研职责从重复实现收敛到协议和发布编排。
 
 ## 运行机制
 
-图 1 从一次任务进入开始展示技能使用和维护。前台持有当前技能快照，后台沿自己的预算作用域生成、验证并登记候选版本。两条路径都向会话写入可查询事件。
+图 1 展示技能使用以及会话反馈后的维护流程。候选字节在后台暂存，反馈用例经人工审批后进入开发与独立验证。
 
 ```mermaid
 flowchart TD
@@ -46,8 +48,13 @@ flowchart TD
     user --> run
     run --> audit["只读轨迹审计"]
     run --> evidence["后续输入触发维护<br/>加入交互与执行证据"]
-    evidence --> edit["SkillOpt 生成补丁<br/>检查 FOCUS 条款"]
-    edit --> check["固定用例验收<br/>产物断言或换序裁判"]
+    evidence --> scope["锁定目标技能与独立验证窗口"]
+    scope --> edit["SkillOpt 生成补丁<br/>检查 FOCUS 条款"]
+    edit --> draft["暂存候选与待审草稿"]
+    draft -->|采集完整| review["人工核对输入与验收标准"]
+    draft -->|采集不完整| rebuild["人工重建独立任务与固定输入"]
+    rebuild --> review
+    review -->|批准后复跑原候选| check["开发集预检 · 独立验证集<br/>产物断言或换序裁判"]
     check -->|分数提升且硬检查满足| publish["发布新版本<br/>保存快照供回滚"]
     check -->|退化或无增益| feedback["记录拒绝原因<br/>回流后续维护"]
     publish --> catalog
@@ -58,7 +65,7 @@ flowchart TD
     class catalog,model,user entry
     class check gate
     class publish,feedback verified
-    class run,audit,evidence,edit data
+    class run,audit,evidence,scope,edit,draft,rebuild,review data
 ```
 
 **图 1.** *技能披露、后台维护及版本发布。* 实线表示运行时中的信息流和条件分支。
@@ -75,7 +82,23 @@ flowchart TD
 
 已标记的专家条款按精确技能路径记录在发布审计中。列表内联标记和段落、代码块、表格前的独立标记都会被识别。候选与回滚同时保留条款内容和标记。决策历史复用现有证据、提议、验证和终态文件，按问题相关度至多回流 4 条、合计 2 KiB，包括已经落盘的成功修改与可修正的失败经验。优化器在原来的单次请求中收到修改摘要和汇总指标，留出题目、产物和详细判词保存在验证侧。 [存储与保护](../weyra/skill_evolution.py) · [SkillHone 第 2.3 节](https://arxiv.org/html/2606.08671v4#S2.SS3)
 
-验证在独立临时工作区用同一冻结清单和准备好的文件字节运行两臂。确定性用例直接评分，主观用例通过显式 `skill_judge` 路由比较匿名 A/B 与 B/A，结论不一致时弃权。验证缓存绑定文件、用例、模型端点和路由配置。自动晋升要求选定指标和成功数同时提升，硬失败总数和逐题数量均不得上升，已经通过的具名硬断言不得退化。验证报告绑定提议、两臂文件、资源和清单散列。发布先记 `prepared`，复查精确路径、基础版本和资源，再原子写入已验证的字节。恢复按实际文件散列和尝试 ID 补齐已发布记录，后续发布先对账未完成记录。直接编辑过的同版本基线按内容散列另存，原版本归档供回滚使用。回滚核验已记录的归档散列和 FOCUS 基线。 [验证器与缓存](../weyra/skill_judge.py) · [发布与恢复](../weyra/skill_evolution.py) · [换序评审研究](https://doi.org/10.48550/arXiv.2306.05685)
+验证在独立临时工作区运行。在线维护与 SkillDiff `--apply` 从一次读取的清单中分别冻结 `development` 和 `validation`。缺少目标技能的 `affected` 验证题时，在优化或识别请求之前暂缓。`test` 只用于外部评测。自动创建只允许使用预先冻结的候选技能名，旧臂为空技能基线。 [选题与执行](../weyra/skill_judge.py) · [SkillDiff 发布入口](../weyra/skilldiff_offline.py)
+
+既有技能的两臂使用同一 `skill_invocation` 路径加载各自快照。报告分别记录技能归因、业务正确性与安全检查。至少一条受影响用例需由失败转为通过，旧版通过的用例需继续通过。确定性用例使用直接产物断言，裁判请求为 0。主观用例用两次换序比较获得每臂的必需布尔判定，`hard` 依据一致的合规结论，`soft` 与 `mixed` 还要求偏好一致。 [验证器与缓存](../weyra/skill_judge.py) · [换序评审研究](https://doi.org/10.48550/arXiv.2306.05685)
+
+发布前与发布锁内共用 `verify_validation_report()`，核验两组窗口哈希、执行和评分版本、技能加载哈希与逐题顺序。`Agent`、`EvolutionStore.maintain()`、`validate_annotation()` 及最终发布事务只接受内置技能级 `SkillValidationGate` 及其冻结 `ReplayWindow`，程序化任意回调或无窗口报告在前置检查即被拦截。从实际产物或两轮保存的裁判响应重新推导结果，并复用 SkillOpt `evaluate_gate()`。撤销窗口会阻断发布。历史最优分在原子发布成功后更新。 [发布事务与恢复](../weyra/skill_evolution.py)
+
+### 会话回放、审批复跑与容量治理
+
+`ReplayCapture` 在文件锁内捕获首次访问的文件前像。单文件上限 64 KiB，总量上限 128 KiB，最多 8 个文件，草稿任务文本上限 8,000 字符。依赖前文、项目指令、记忆、自定义系统指令或不受支持工具的任务由维护者重建测试输入。通用会话事件与维护审计保存摘要元数据，旧会话在导出时会过滤回放原文。 [回放采集与导出](../weyra/skill_replay.py) · [会话导出](../weyra/session.py)
+
+前台会话后续输入由宿主标记为 `session_followup`。后台维护在缺少独立验证题时保持零优化器调用。有题时，对合法且归因明确的 `apply` 或 `create` 暂存候选字节并保存脱敏草稿，返回 `deferred`（`current_replay_not_approved`），此时验证调用为 0。采集完整时草稿带有固定输入。采集失败时保留原因和交互来源，等待维护者提供独立的复现任务。普通后续输入被模型判定为 `discard` 时只记处理结果。 [Observer 源码归属](../THIRD_PARTY_NOTICES.md#alibaba-skill-up-observer-source-and-evaluation-interfaces)
+
+维护者通过宿主命令 `python -m weyra.skill_replay` 完成人工闭环。`approve` 补充可信断言，把用例登记为 `development`，模型调用为 0。自动采集和人工重建分别标记为 `captured` 和 `reconstructed`。`resume` 核对暂存事件、原提议、候选字节、回放身份、批准的用例哈希、基线和独立验证窗口，优化器调用为 0。复跑与独立验证共享 20,000 Token 预算，从旧版失败到候选通过是本轮回归的发布要求。发布事务持有草稿锁和清单锁，复核批准凭证及开发题与冻结验证题的输入重叠。已写入清单但尚未完成草稿落盘时返回 `approval_not_finalized`，可用原审批参数重试。暂存先落审计记录再挂接到待审草稿，审计写入失败可以重新暂存。 [回放与 CLI](../weyra/skill_replay.py) · [发布事务](../weyra/skill_evolution.py)
+
+活跃容量默认上限为每技能 **2 道开发题、4 道独立验证题、10 条待审草稿**，项目合计 **100 条待审草稿**。活跃窗口超限时暂缓并返回计数。归档过时条目（`archived: true`）可释放容量，归档开发题仍参与同技能的精确输入查重。完整采集的待审草稿按技能、输入指纹和反馈去重。采集缺失时按同一交互和反馈去重，以免不同轮次的候选混用。文件工具拒绝访问技能演进私有路径、验证缓存和验证清单，覆盖配置文件和 Python SDK 两种清单传入方式，并把保护路径传递给子代理。前台 Shell 继承宿主用户权限，独立验证工作区仅保留受限文件与技能工具。 [审批与 CLI](../weyra/skill_replay.py) · [文件工具校验](../weyra/core/tools.py) · [Shell 执行](../weyra/tools.py)
+
+遇到 `validation_development_overlap:<验证题 ID>/<开发题 ID>` 时，可根据题号定位冲突并替换独立验证题。判重比较去除首尾空白的任务文本与规范化路径下的输入文件内容。仅改变题号或文件路径的写法仍会命中。 [选题与防重叠复核](../weyra/skill_judge.py)
 
 ### 离线 SkillDiff 先验识别
 
@@ -95,15 +118,59 @@ Weyra 的技能召回使用本地 BM25 及中文单字、相邻双字滑窗。BG
 
 ## 评测结果
 
-### 30 轮技能维护与故障注入
+评测结果严格区分三类证据：**工程回归**、**合成固定候选门禁对照**与**真实公开基准评测**，不混用口径。
 
-离线套件用 `ScriptedProvider` 驱动真实会话、工具、预算、演进存储与验证组件。演进场景从一个含四条专家规则的技能出发，使用两条固定 JSON 产物验收用例，30 轮依次注入删除专家条款、产物退化、表述改动和可通过验收的补丁。对照分支是按脚本周期删除规则的无护栏文本更新，用于检验保护机制。
+### 1. 工程回归：30 轮技能维护、故障注入与写作演示
+
+离线套件用 `ScriptedProvider` 驱动真实会话、工具、预算、演进存储与严格技能级验证组件。30 轮场景已迁移至 `strict-audit` 的技能级清单（1 道 `protected` + 1 道 `affected` 验证题，通过原生 `skill_invocation` 加载），从一个含四条专家规则的技能出发，30 轮依次注入删除专家条款、产物退化、表述改动和可通过验收的补丁。对照分支是按脚本周期删除规则的无护栏文本更新，用于检验保护机制。
 
 ![脚本压测结果，Weyra 保留 4/4 条专家规则，脚本删除对照保留 0/4。三十轮中 6 次条款删除被拦截、23 次候选因退化或无增益被拒、1 次晋升。](figures/skill-retention.png)
 
 **图 2.** *30 轮脚本演进中的专家条款保留与候选处置。* 在进入验证的 24 个候选上，旧版与候选共进行 96 次用例结果查询，缓存命中 46 次。确定性用例共调用裁判模型 0 次。 [套件与夹具](../benchmarks/reliability/run_suite.py)
 
-过渡版 `d5f5c86` 用自己的锚点和边界知识场景也达到了 100% 留存和一次有效晋升。新版以更短的自研核心保留了相同量级的护栏表现，两套夹具各自验证代码路径。最新工程回归中，**6/6 类**故障注入通过。只读审计还识别了干净轨迹与含错误循环、未校验完成声明的轨迹。独立写作演示用换序裁判发布 `1.0.1`，然后以 `1.0.2` 回滚到原正文。 [故障与审计回归](../tests/test_reliability_benchmarks.py) · [写作演示](../weyra/demos.py)
+过渡版 `d5f5c86` 用自己的锚点和边界知识场景也达到了 100% 留存和一次有效晋升。12 月 6 日合并前通过 **175 项本地测试**及 **6/6 类**故障注入。其中一项端到端回归在快照缺失时从真实会话保存待审草稿，审核人补齐输入后，以脚本模型执行开发和独立验证的两组双臂任务，再发布原暂存候选。回归也覆盖旧草稿复用、审批写入失败重试、历史输入重叠和发布期间出现的重叠。离线写作演示覆盖换序裁判发布 `1.0.1` 和 `1.0.2` 回滚。 [基线验收汇总](project-evolution.md#当前基线验收汇总) · [端到端回归](../tests/test_skill_evolution_closing.py) · [写作演示](../weyra/demos.py)
+
+### 2. 合成固定候选门禁对照（Experiment 1）
+
+本实验为零 API 本地合成夹具，两组共享同一固定候选和预设执行结果，仅检验发布决策与报告校验，不代表真实公开留出集得分。旧门禁组仅运行历史只读 `gate.evaluate()` 对照，新门禁组经严格 `EvolutionStore.maintain()` 发布。
+
+| 组别 | 误晋升 | 有效晋升 | 验证用例相关性 | 暂缓率 | 真实公开留出通过率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 旧式无范围门禁（历史只读对照） | 3/6 | 1 | 10/12 (83.3%) | 0/6 (0.0%) | `N/A` |
+| 技能级严格门禁（当前默认发布） | 0/6 | 1 | 10/10 (100.0%) | 2/6 (33.3%) | `N/A` |
+
+对照脚本位于 [public_adapters.py](../benchmarks/skills_eval/public_adapters.py)。
+
+### 3. 真实公开基准评测（Alibaba `skill-up` 与 SkillLearnBench）
+
+| 公开基准 | 固定上游提交 | 当前状态与结果 |
+| --- | --- | --- |
+| Alibaba `skill-up` 原生规则判题冒烟 | `4eac9f12` | 代码通过 `go test -overlay` 直接运行上游 `exclude-dependencies.yaml` 原生判分器；未传入本地固定检出路径时返回 `unavailable`。 |
+| SkillLearnBench 公开试点（11 实例、5 道留出题） | `726e1f79` | 已接入单题与留出集配对入口。容器从会话 SQLite 提取遥测，判定来自上游验证器实际写入的二元奖励。本次完成离线回归，真实公开配对结果仍为 `N/A`。 |
+
+Alibaba 冒烟直接读取固定提交 `4eac9f12` 的 `exclude-dependencies.yaml` 并调用上游 Go 判分器。SkillLearnBench 使用固定提交 `726e1f79` 的 Docker runner 和原生验证器；Weyra 预定两个任务族共 11 个实例（2 开发、2 保护性验证、2 受影响验证、5 留出），运行需启动 Docker、安装上游宿主依赖 `json-repair` 并设置模型凭据（GitHub 任务另需 `GH_TOKEN`）。 [离线适配](../benchmarks/skills_eval/public_adapters.py) · [容器执行入口](../benchmarks/skills_eval/skilllearnbench_runner.py) · [Alibaba 夹具](https://github.com/alibaba/skill-up/blob/4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f/examples/code-stats/evals/cases/exclude-dependencies.yaml) · [SkillLearnBench 执行器](https://github.com/cxcscmu/SkillLearnBench/blob/726e1f79b96b0cb3d729d0e55a1c847e0b5353ae/core/eval_runner.py)
+
+```bash
+# 从源码仓库运行配对对照和 Alibaba 原生判题冒烟
+python -m benchmarks.skills_eval.public_adapters --skill-up-repo /path/to/pinned-skill-up
+
+# 运行一条 SkillLearnBench 试点用例，先设置 WEYRA_BENCH_MODEL
+python -m benchmarks.skills_eval.public_adapters \
+  --skilllearnbench-repo /path/to/pinned-SkillLearnBench \
+  --task-family offer-letter-generator --instance instance-3 --model "$WEYRA_BENCH_MODEL" \
+  --weyra-wheel /path/to/weyra-0.1.4-py3-none-any.whl --trials-dir /tmp/weyra-trials
+```
+
+可用 `--skill-dir` 指定技能快照。省略该选项会运行空技能基线。
+
+配对入口使用同一个 Weyra wheel、模型和运行预算，调用同一个上游验证器。两组输入各自使用 `<根目录>/<任务族>/<技能目录>/SKILL.md` 布局，同目录的技能资源随快照复制。每次运行保存两组快照与逐题的 `paired-result.json`。通过率只统计两组都有有效判定的题，Token 对照还要求两组均有实际用量。
+
+```bash
+python -m benchmarks.skills_eval.public_adapters \
+  --skilllearnbench-repo /path/to/pinned-SkillLearnBench --model "$WEYRA_BENCH_MODEL" \
+  --weyra-wheel /path/to/weyra-0.1.4-py3-none-any.whl --trials-dir /tmp/weyra-trials \
+  --baseline-root /path/to/baseline-snapshots --candidate-root /path/to/candidate-snapshots
+```
 
 ### 五语言编码与失败后修复
 
@@ -128,7 +195,7 @@ Weyra 的技能召回使用本地 BM25 及中文单字、相邻双字滑窗。BG
 
 ### 三域技能评测协议
 
-当前在线评测入口覆盖审计台账、事件分诊、发布清单三类 SOP，每域 6 题，配对运行三组共 54 次任务。单轮无技能组检验公开任务输入，允许二次尝试的无技能组接收有界诊断，技能组同时看到目标和干扰技能摘要，任务指令引导按需查找 SOP。评价产物合规、目标激活、干扰误触发、轨迹以及请求用量。另有既有技能更新和无技能基线新建的验证场景。结果解释以技能向任务提供的 SOP 信息为条件，资源开销按各组实际记录单独比较。 [三域评测入口](../benchmarks/skills_eval/run_benchmark.py)
+三域在线评测入口覆盖审计台账、事件分诊、发布清单三类 SOP，每域 6 题，配对运行三组共 54 次任务。单轮无技能组检验公开任务输入，允许二次尝试的无技能组接收有界诊断，技能组同时看到目标和干扰技能摘要，任务指令引导按需查找 SOP。评价产物合规、目标激活、干扰误触发、轨迹以及请求用量。既有技能更新和空技能基线创建场景已迁移到技能级清单，本次发布完成了清单校验。结果解释以技能向任务提供的 SOP 信息为条件，资源开销按各组实际记录单独比较。 [三域评测入口](../benchmarks/skills_eval/run_benchmark.py)
 
 ## 运行与复现
 
@@ -144,11 +211,60 @@ when_to_use: Formal progress reviews and delivery summaries.
 - Start a formal progress report with the decision and its supporting evidence.
 ```
 
-需要自动维护时，在项目内保存固定验证清单，并将路径填入 `[skill_evolution].validation_manifest`，设置 `enabled = true`。每个用例提供 `id`、`prompt`、`files` 和可验收产物，确定性用例可声明 `deterministic_only = true`。主观用例配置 `rubric` 及独立的 `[routes.skill_judge]`。在有权限的交互会话中提供持续适用的反馈，可用 `/skill-history report-writing` 与 `/skill-rollback report-writing 1.0.0` 查看历史和回滚。 [配置模板](../weyra.example.toml) · [测试中的验证清单](../tests/test_skill_evolution_2026.py)
+需要自动维护时，在项目内保存固定清单，并填入 `[skill_evolution].validation_manifest`，开启 `enabled = true`。每条用例须包含 `id`、`skill_id`、`role`、`split`、`prompt`、`files` 与可验收产物或评分标准。启用含主观开发题或验证题的清单时，配置独立 `[routes.skill_judge]`。下面是一条确定性清单用例。 [配置模板](../weyra.example.toml) · [测试夹具](../tests/test_skill_scoped_regression.py)
+
+```json
+{
+  "cases": [
+    {
+      "id": "summary-active",
+      "skill_id": "report-writing",
+      "role": "affected",
+      "split": "validation",
+      "prompt": "Read data.txt and write only the ACTIVE record IDs to summary.txt.",
+      "files": {"data.txt": "ID-1 ACTIVE\nID-2 ARCHIVED"},
+      "expected_artifacts": {"summary.txt": "ID-1"},
+      "deterministic_only": true
+    }
+  ]
+}
+```
+
+在有编辑权限的会话中提供可复用的反馈后，后台会暂存候选与待审草稿。先用 `list` 查看草稿。以下例子适用于自动采集已齐全、且维护者确认输出应为 `ID-1` 的情况。
+
+```bash
+python -m weyra.skill_replay list --project . --status pending
+# 将 DRAFT_ID 设为 list 返回的草稿 ID。
+python -m weyra.skill_replay approve --project . --draft-id "$DRAFT_ID" --expected-artifacts-json '{"summary.txt": "ID-1"}'
+python -m weyra.skill_replay resume --project . --draft-id "$DRAFT_ID"
+```
+
+采集不完整时，将可独立执行的任务和固定 UTF-8 输入写入 JSON 文件。例如：
+
+```json
+{
+  "prompt": "从 data.txt 读取记录，将状态为 ACTIVE 的记录 ID 写入 summary.txt。",
+  "files": {"data.txt": "ID-7 ARCHIVED\nID-4 ACTIVE\nID-9 ACTIVE"}
+}
+```
+
+保存为 `reconstruction.json` 后，用原待审草稿 ID 审批和复跑。纯文本任务可提供 `"files": {}`，并使用 `--criteria` 或 `--rubric`。需要编辑输入时，用 `writable_input_paths` 列出可修改的文件，其余输入必须保持原样。
+
+```bash
+python -m weyra.skill_replay approve --project . --draft-id "$DRAFT_ID" \
+  --reconstruction-json reconstruction.json \
+  --expected-artifacts-json '{"summary.txt":"ID-4\nID-9"}'
+python -m weyra.skill_replay resume --project . --draft-id "$DRAFT_ID"
+```
+
+使用 `/skill-history report-writing` 查看版本记录，使用 `/skill-rollback report-writing 1.0.0` 回滚。
+
+本地全量离线验证命令：
 
 ```bash
 python -m pip install -e '.[dev,tui]'
 python -m pytest -q
+python -m ruff check .
 python benchmarks/reliability/run_suite.py --out /tmp/weyra-reliability.json
 python benchmarks/polyglot/report.py
 weyra demo --scenario writing --offline --project /tmp/weyra-writing

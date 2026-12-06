@@ -211,6 +211,23 @@ async def run(args) -> int:
             if args.apply
             else None
         )
+        frozen_plan = development_plan = None
+        if gate is not None:
+            window = gate.freeze_manifest()
+            frozen_plan = gate.resolve_plan(snapshot.name, window=window)
+            development = gate.resolve_plan(snapshot.name, splits=("development",), window=window)
+            development_plan = development if development.cases else None
+            blocked = frozen_plan.reason or (development_plan.reason if development_plan else "")
+            if blocked:
+                result = {
+                    "status": "deferred",
+                    "skill": snapshot.name,
+                    "reason": blocked,
+                    "recognition_calls": 0,
+                    "base_hash": snapshot.content_hash,
+                }
+                print(json.dumps(result, ensure_ascii=False))
+                return 1
         analysis = await analyze(snapshot, args.topic, runtime, context)
         result = {
             "status": "preview",
@@ -222,7 +239,7 @@ async def run(args) -> int:
         if args.apply:
             store = EvolutionStore(skills, session=session)
             outcome = await store.validate_annotation(
-                snapshot, analysis.coverage, gate, context=context
+                snapshot, analysis.coverage, gate, context=context, plan=frozen_plan, development_plan=development_plan,
             )
             result["publication"] = outcome
         print(json.dumps(result, ensure_ascii=False))

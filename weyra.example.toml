@@ -35,7 +35,12 @@ summary_mode = "dsh_checkpoint"
 # output_per_million = "填写已核实数值"
 
 # 技能演进按项目启用。固定验证清单（validation_manifest）与编辑权限共同控制后台维护。
-# 可执行的确定性断言直接评分。主观 rubric 用例使用显式配置的 [routes.skill_judge]。
+# 每题必填 skill_id、role（affected / protected）、split（development / validation / test）。
+# 独立 validation 用例决定晋升，经审核的会话回放仅可进入 development。
+# 同一技能的 validation 输入须独立于历史 development，包含已归档开发题。
+# 原任务缺少回放输入时，用 python -m weyra.skill_replay approve --reconstruction-json PATH
+# 提交独立任务与固定输入，并通过现有审批参数提供验收标准。完整示例见 docs/skill-evolution.md。
+# 确定性断言直接评分。含主观 development 或 validation 用例时配置 [routes.skill_judge]。
 # 独立运行 python -m weyra.skilldiff_offline 同样需要显式 skill_judge 路由。
 # [routes.skill_judge]
 # provider = "your-compatible-provider"

@@ -31,6 +31,9 @@
 !/benchmarks/skills_eval/
 /benchmarks/skills_eval/*
 !/benchmarks/skills_eval/run_benchmark.py
+!/benchmarks/skills_eval/public_adapters.py
+!/benchmarks/skills_eval/skill_up_smoke_test.go
+!/benchmarks/skills_eval/skilllearnbench_runner.py
 
 /.github/*
 !/.github/workflows/
@@ -58,11 +61,12 @@
 !/scripts/verify_source.py
 !/scripts/capture_readme.py
 
-# Only Python source and the terminal stylesheet may enter the runtime tree.
+# Runtime source and explicitly shipped assets.
 /weyra/**/*
 !/weyra/**/
 !/weyra/**/*.py
 !/weyra/**/*.tcss
+!/weyra/SKILL_UP_LICENSE.txt
 
 # Optional local evaluation modules.
 /weyra/_benchmark_compat.py

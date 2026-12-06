@@ -393,10 +393,11 @@ def load_config(project, overrides=None):
         import json as _json
         from .skill_judge import _is_deterministic_case, _manifest_cases
         parsed_manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+        cases = _manifest_cases(parsed_manifest, require_scoped=True)
         default_rubric = str(parsed_manifest.get("rubric", "")).strip()
         needs_judge = any(
             not _is_deterministic_case({**({"rubric": default_rubric} if default_rubric else {}), **c})
-            for c in _manifest_cases(parsed_manifest)
+            for c in cases if c["split"] != "test"
         )
         if needs_judge and models.get("skill_judge") is None:
             raise ValueError("Rubric-based validation_manifest requires explicit skill_judge route")

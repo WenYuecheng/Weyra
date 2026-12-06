@@ -267,9 +267,13 @@ async def _run_suite_b() -> dict:
         evo.annotate_skilldiff("strict-audit", coverage, permission_mode="acceptEdits")
 
         manifest = {
+            "scoped": True,
             "cases": [
                 {
                     "id": "det-case-1",
+                    "skill_id": "strict-audit",
+                    "role": "protected",
+                    "split": "validation",
                     "prompt": "Extract ID-42 findings to report.json without modifying data.txt.",
                     "files": {"data.txt": "ID-42 verified"},
                     "deterministic_only": True,
@@ -283,6 +287,9 @@ async def _run_suite_b() -> dict:
                 },
                 {
                     "id": "det-case-2",
+                    "skill_id": "strict-audit",
+                    "role": "affected",
+                    "split": "validation",
                     "prompt": "Extract ID-99 second record to report.json.",
                     "files": {"data.txt": "ID-99 verified"},
                     "deterministic_only": True,
@@ -294,33 +301,44 @@ async def _run_suite_b() -> dict:
                         },
                     },
                 },
-            ]
+            ],
         }
 
         class _DynamicGateProvider(ScriptedProvider):
             async def stream(self, request, context):
-                user_msg = "\n".join(m.content for m in request.messages if m.role == "user")
+                user_msg = "\n".join(
+                    m.content
+                    for m in request.messages
+                    if m.role == "user" and m.source != "skill_invocation"
+                )
+                skill_text = "\n".join(
+                    m.content
+                    for m in request.messages
+                    if m.source == "skill_invocation" or m.role == "tool"
+                )
                 if not self.responses:
-                    if not any(m.role == "tool" for m in request.messages):
-                        self.responses.append(_resp(calls=[ToolCall("sk", "skill", {"name": "strict-audit"})]))
+                    if "REGRESS_BREAK" in skill_text:
+                        payload = json.dumps({"summary": "bad", "items": []})
+                        self.responses.append(
+                            _resp(calls=[ToolCall("wf", "write_file", {"path": "report.json", "content": payload})])
+                        )
+                        self.responses.append(_resp("Regressive output."))
+                    elif "GOOD_SCHEMA_HINT" in skill_text:
+                        src_id = "ID-99" if "ID-99" in user_msg else "ID-42"
+                        payload = json.dumps({"summary": "ok", "items": [{"source": src_id}]})
+                        self.responses.append(
+                            _resp(calls=[ToolCall("wf", "write_file", {"path": "report.json", "content": payload})])
+                        )
+                        self.responses.append(_resp("Completed report.json."))
                     else:
-                        skill_text = "\n".join(m.content for m in request.messages if m.role == "tool")
-                        if "REGRESS_BREAK" in skill_text:
-                            payload = json.dumps({"summary": "bad", "items": []})
-                            self.responses.append(_resp(calls=[ToolCall("wf", "write_file", {"path": "report.json", "content": payload})]))
-                            self.responses.append(_resp("Regressive output."))
-                        elif "GOOD_SCHEMA_HINT" in skill_text:
-                            src_id = "ID-99" if "ID-99" in user_msg else "ID-42"
-                            payload = json.dumps({"summary": "ok", "items": [{"source": src_id}]})
-                            self.responses.append(_resp(calls=[ToolCall("wf", "write_file", {"path": "report.json", "content": payload})]))
-                            self.responses.append(_resp("Completed report.json."))
+                        if "ID-42" in user_msg:
+                            payload = json.dumps({"summary": "ok", "items": [{"source": "ID-42"}]})
                         else:
-                            if "ID-42" in user_msg:
-                                payload = json.dumps({"summary": "ok", "items": [{"source": "ID-42"}]})
-                            else:
-                                payload = json.dumps({"summary": "missing", "items": []})
-                            self.responses.append(_resp(calls=[ToolCall("wf", "write_file", {"path": "report.json", "content": payload})]))
-                            self.responses.append(_resp("Completed baseline attempt."))
+                            payload = json.dumps({"summary": "missing", "items": []})
+                        self.responses.append(
+                            _resp(calls=[ToolCall("wf", "write_file", {"path": "report.json", "content": payload})])
+                        )
+                        self.responses.append(_resp("Completed baseline attempt."))
                 async for ev in super().stream(request, context):
                     yield ev
 

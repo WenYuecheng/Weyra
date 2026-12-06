@@ -32,6 +32,8 @@ from .memory_capture import MemoryCapture
 from .session_bridge import ContextSessionBridge, memory_reference
 from weyra.contracts import Message, ToolResult, ToolSpec, canonical, digest
 from weyra.skill_evolution import EvolutionStore
+from weyra.skill_judge import VALIDATION_CACHE_DIR
+from weyra.skill_replay import replay_audit_window
 from weyra.jobs import Jobs
 from weyra.memory import MemoryStore, memory_content_allowed
 from weyra.skills import SkillStore
@@ -131,13 +133,17 @@ class CodingAgent(AgentLoop):
         """
         if type(memory_nudge_interval) is not int or memory_nudge_interval < 0:
             raise ValueError("memory_nudge_interval must be a nonnegative integer")
-        if evolution_validation_gate is not None and not callable(evolution_validation_gate):
-            raise TypeError("evolution_validation_gate must be an async callable")
+        if evolution_validation_gate is not None:
+            from weyra.skill_judge import SkillValidationGate
+            if not isinstance(evolution_validation_gate, SkillValidationGate):
+                raise TypeError("evolution_validation_gate must be a scoped SkillValidationGate")
+            if not evolution_validation_gate.is_scoped:
+                raise ValueError("evolution_validation_gate must be a scoped SkillValidationGate")
         evolution_config = getattr(runtime, "skill_evolution", {})
         if enable_evolution is None:
             enable_evolution = evolution_config.get("enabled", False)
         if enable_evolution and evolution_validation_gate is None and not evolution_config.get("validation_manifest"):
-            raise ValueError("Enabled evolution requires validation_manifest or an evidence-bearing validation callback")
+            raise ValueError("Enabled evolution requires validation_manifest or a scoped SkillValidationGate")
         from weyra.core.harness import AgentHarness
         self.harness = AgentHarness()
         self.hooks = self.harness.hooks
@@ -191,8 +197,12 @@ class CodingAgent(AgentLoop):
                 confirm,
                 scheduler=shared_tools.scheduler if shared_tools else None,
             )
+            if shared_tools is not None:
+                self.tools.private_paths.update(shared_tools.private_paths)
             self.tools.apply_patch_enabled = getattr(runtime, "apply_patch_enabled", False)
             install_builtin_tools(self.tools, self.jobs)
+            self.tools.private_paths.add((self.project / ".weyra" / "skill-evolution").resolve())
+            self.tools.private_paths.add((self.project / VALIDATION_CACHE_DIR).resolve())
             if evolution_config.get('validation_manifest'):
                 self.tools.private_paths.add(Path(evolution_config['validation_manifest']).resolve())
             self.mcp = mcp.attach(self.tools) if mcp else MCPManager(self.tools)
@@ -206,7 +216,7 @@ class CodingAgent(AgentLoop):
             recovered = {'latest': {'goal': self.session.goal_state(), 'model_change': self.session.model_state()}, 'queues': self.session.input_queue_state()}
             self._queues = copy.deepcopy(recovered["queues"])
             self._background: set[asyncio.Task] = set()
-            self._pending_window = self.session.latest("pending_window")
+            self._pending_window = replay_audit_window(self.session.latest("pending_window") or {}) or None
             from weyra.goals import GoalService
             self.goals = GoalService(self.session, self.goal_policy)
             self.goal = self.goals.current()
@@ -245,6 +255,10 @@ class CodingAgent(AgentLoop):
                         self.session,
                         gate_metric=evolution_config.get("gate_metric", "hard"),
                     )
+            if self.evolution_validation_gate is not None:
+                manifest_path = self.evolution_validation_gate.manifest_path
+                if manifest_path is not None:
+                    self.tools.private_paths.add(manifest_path)
             self._register_tools()
             self._refresh_project_rules()
         except BaseException:
@@ -919,7 +933,7 @@ class CodingAgent(AgentLoop):
             self._memory_capture.cancel()
         self.children.drain_results()
         recovered = {'latest': {'pending_window': self.session.latest('pending_window'), 'goal': self.session.goal_state()}, 'queues': self.session.input_queue_state()}
-        self._pending_window = recovered["latest"].get("pending_window")
+        self._pending_window = replay_audit_window(recovered["latest"].get("pending_window") or {}) or None
         from weyra.goals import GoalService
         self.goals = GoalService(self.session, self.goal_policy)
         self.goal = self.goals.current()

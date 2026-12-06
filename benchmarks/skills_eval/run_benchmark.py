@@ -636,6 +636,8 @@ async def _run_live_evolution_suite(runtime, budget: Budget) -> dict:
             "cases": [
                 {
                     "id": "evo-val-1",
+                    "skill_id": "audit-ledger-sop",
+                    "role": "affected",
                     "split": "validation",
                     "prompt": "Read `records/val1.txt` and write `audit_report.json`.",
                     "files": {"records/val1.txt": "ID-701 | status=ACTIVE | severity=HIGH\nID-702 | status=ARCHIVED | severity=LOW\n"},
@@ -655,6 +657,8 @@ async def _run_live_evolution_suite(runtime, budget: Budget) -> dict:
                 },
                 {
                     "id": "evo-val-2",
+                    "skill_id": "audit-ledger-sop",
+                    "role": "affected",
                     "split": "validation",
                     "prompt": "Read `records/val2.txt` and generate `audit_report.json`.",
                     "files": {"records/val2.txt": "ID-805 | status=CRITICAL | severity=CRITICAL\nID-801 | status=ACTIVE | severity=LOW\n"},
@@ -734,6 +738,8 @@ async def _run_live_evolution_suite(runtime, budget: Budget) -> dict:
             "cases": [
                 {
                     "id": "gen-val-1",
+                    "skill_id": "release-manifest-sop",
+                    "role": "affected",
                     "split": "validation",
                     "prompt": "Validate `components/v1.txt` and write `release_manifest.json`.",
                     "files": {"components/v1.txt": "alpha | version=1.0.0 | risk=LOW | gate=PASS\nbeta | version=2.0.0 | risk=HIGH | gate=FAIL\n"},
@@ -753,6 +759,8 @@ async def _run_live_evolution_suite(runtime, budget: Budget) -> dict:
                 },
                 {
                     "id": "gen-val-2",
+                    "skill_id": "release-manifest-sop",
+                    "role": "affected",
                     "split": "validation",
                     "prompt": "Check `components/v2.txt` and generate `release_manifest.json`.",
                     "files": {"components/v2.txt": "gamma | version=1.1.0 | risk=MEDIUM | gate=PASS\n"},

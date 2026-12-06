@@ -23,6 +23,7 @@ where = ["."]
 include = ["weyra*"]
 
 [tool.setuptools.package-data]
+"weyra" = ["SKILL_UP_LICENSE.txt"]
 "weyra.tui" = ["*.tcss"]
 
 [tool.setuptools.data-files]

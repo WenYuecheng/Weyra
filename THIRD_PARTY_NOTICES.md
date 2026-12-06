@@ -123,3 +123,40 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+## Alibaba `skill-up` (Observer Source and Evaluation Interfaces)
+
+Weyra uses the following parts of `alibaba/skill-up` at commit
+`4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f`:
+
+| Upstream source | Weyra usage |
+| --- | --- |
+| `plugins/codex-skill-up/scripts/observer.py` | `REDACTION_RULES`, `redact()` and `assign_observation_id()` are copied in `weyra/_skill_up_observer.py`. Weyra retains additional credential patterns. |
+| `observer.py`, `candidate_case()` | The case ID, description and prompt generation are adapted in `candidate_case_fields()` for an observation from Weyra's Session and a JSON draft. Weyra's own `ReplayCapture`, draft storage, approval locks and manifest registration supply inputs and maintain the approval record. |
+| `internal/judge/agent_judge.go` | The named Boolean criterion protocol is adapted to Weyra's order-swapped pairwise judge in `weyra/skill_judge.py`. |
+| `examples/code-stats/evals/cases/exclude-dependencies.yaml` | The upstream Go rule judge reads the fixture directly for the offline smoke check in `benchmarks/skills_eval/skill_up_smoke_test.go`. |
+
+Source: https://github.com/alibaba/skill-up/tree/4eac9f12eae1e8267d3c9e65a4ad24f97cc6806f
+License: Apache License 2.0, included in `weyra/SKILL_UP_LICENSE.txt`.
+
+
+## SkillLearnBench (Offline Evaluation Adapter Reference)
+
+The optional runner in `benchmarks/skills_eval/skilllearnbench_runner.py`
+registers Weyra in `cxcscmu/SkillLearnBench`, pinned at commit
+`726e1f79b96b0cb3d729d0e55a1c847e0b5353ae` (`agents/__init__.py`,
+`core/eval_runner.py`, and native task suites `github-repo-analytics` and
+`offer-letter-generator`). No upstream SkillLearnBench tasks or verifiers are
+modified or embedded in Weyra's online validation gate.
+Source: https://github.com/cxcscmu/SkillLearnBench/tree/726e1f79b96b0cb3d729d0e55a1c847e0b5353ae
+License: MIT (see upstream repository `LICENSE`).
+
+
+## Research Design References (Non-Ported)
+
+- **SkillHone** (Tencent, EMNLP 2026 Industry Track, arXiv:2606.08671):
+  conceptual reference for persistent decision history retrieval in `weyra/skill_evolution.py`.
+- **LifecycleSkillBench** (arXiv:2611.39662):
+  conceptual reference for separating `affected` repair cases from `protected`
+  retention cases in `weyra/skill_judge.py` (CoordinateClosure is not ported).
