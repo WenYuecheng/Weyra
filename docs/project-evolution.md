@@ -113,14 +113,14 @@
 
 ## 当前基线验收汇总
 
-12 月 6 日本地工作树通过 **174 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟及零 API 可靠性基准。wheel 与源码包均构建成功，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 5 日的前一基线通过 166 项用例。TUI 回归需要安装 `[tui]`。
+12 月 6 日合并前通过 **175 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟及零 API 可靠性基准。wheel 与源码包均构建成功，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 5 日的前一基线通过 166 项用例。TUI 回归需要安装 `[tui]`。
 
 - 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
 - 记忆上下文投影、脱敏、开关与压缩兼容回归（11 项）：[`tests/test_memory_context.py`](../tests/test_memory_context.py)
 - 记忆证据溯源、后台周期复盘与旧版读取回归（8 项）：[`tests/test_memory_capture.py`](../tests/test_memory_capture.py)
 - 技能发现、演进护栏、验证缓存、回滚归档及 SkillDiff 回归（52 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
-- 技能级选题、双窗口发布证据、回放审核和基准适配（35 项）：[`tests/test_skill_scoped_regression.py`](../tests/test_skill_scoped_regression.py)
+- 技能级选题、双窗口发布证据、回放审核、验证清单访问隔离和基准适配（36 项）：[`tests/test_skill_scoped_regression.py`](../tests/test_skill_scoped_regression.py)
 - 回放与人工重建、发布并发、预算及公开评测配对（33 项）：[`tests/test_skill_evolution_closing.py`](../tests/test_skill_evolution_closing.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)

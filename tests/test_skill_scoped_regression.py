@@ -961,7 +961,8 @@ def test_replay_capture_marks_unsupported_tools_non_replayable(tmp_path):
         asyncio.run(agent.close())
 
 
-def test_redaction_and_private_replay_path_protection(tmp_path):
+@pytest.mark.parametrize("configured_gate", [True, False])
+def test_redaction_and_private_replay_path_protection(tmp_path, configured_gate):
     raw = "Use token sk-ant-secretvalue1234567890 and Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
     assert contains_secret(raw) is True
     clean, had = redact(raw)
@@ -973,14 +974,38 @@ def test_redaction_and_private_replay_path_protection(tmp_path):
     rt, _, _ = _offline_runtime()
     manifest = tmp_path / "cases.json"
     manifest.write_text(json.dumps({"cases": [_scoped_case("c1", "writer")]}), encoding="utf-8")
-    rt.skill_evolution = {"enabled": True, "validation_manifest": str(manifest)}
-    agent = Agent(tmp_path, rt, permission_mode="bypassPermissions", enable_memory=False, enable_evolution=True)
+    gate = None
+    if configured_gate:
+        rt.skill_evolution = {"enabled": True, "validation_manifest": str(manifest)}
+    else:
+        gate = SkillValidationGate(rt, Budget(), manifest)
+    agent = Agent(
+        tmp_path, rt, permission_mode="bypassPermissions", enable_memory=False, enable_evolution=True,
+        evolution_validation_gate=gate,
+    )
     try:
         draft_file = tmp_path / ".weyra" / "skill-evolution" / "replay-drafts" / "d1.json"
         draft_file.parent.mkdir(parents=True, exist_ok=True)
         draft_file.write_text('{"secret": true}', encoding="utf-8")
         with pytest.raises(PermissionError, match="Host validation data"):
             agent.tools.resolve_path(".weyra/skill-evolution/replay-drafts/d1.json")
+        with pytest.raises(PermissionError, match="Host validation data"):
+            agent.tools.resolve_path("cases.json")
+        cache = ".weyra/internal/skill-validation-cache/cached.json"
+        with pytest.raises(PermissionError, match="Host validation data"):
+            agent.tools.resolve_path(cache)
+
+        async def check_delegated_tool_access():
+            child = await agent.spawn_child()
+            try:
+                with pytest.raises(PermissionError, match="Host validation data"):
+                    child.tools.resolve_path("cases.json")
+                with pytest.raises(PermissionError, match="Host validation data"):
+                    child.tools.resolve_path(cache)
+            finally:
+                await child.close()
+
+        asyncio.run(check_delegated_tool_access())
     finally:
         asyncio.run(agent.close())
 

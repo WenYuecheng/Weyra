@@ -47,6 +47,7 @@ MAX_JUDGE_CRITERIA = 8
 MAX_CRITERION_TEXT = 200
 MAX_DEV_CASES_PER_SKILL = 2
 MAX_VAL_CASES_PER_SKILL = 4
+VALIDATION_CACHE_DIR = Path(".weyra/internal/skill-validation-cache")
 MAX_CACHE_ENTRIES = 64
 MAX_CACHE_BYTES = 2_000_000
 _ALLOWED_TOOLS = frozenset({"read_file", "write_file", "list_files", "skill", "edit_file", "grep_search"})
@@ -1624,7 +1625,7 @@ def _load_cache(gate, name: str) -> tuple[Path | None, dict]:
     project = getattr(session, "project_path", None)
     path = None
     if project:
-        path = Path(project) / ".weyra" / "internal" / "skill-validation-cache" / (_digest(name) + ".json")
+        path = Path(project) / VALIDATION_CACHE_DIR / (_digest(name) + ".json")
         reject_symlinks(path)
     memory = getattr(gate, "_validation_cache", {})
     entries = memory.get(name, {})
