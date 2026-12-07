@@ -34,10 +34,12 @@ summary_mode = "dsh_checkpoint"
 # input_per_million = "填写已核实数值"
 # output_per_million = "填写已核实数值"
 
-# 技能演进按项目启用。固定验证清单（validation_manifest）与编辑权限共同控制后台维护。
+# 技能演进按项目启用，支持 maintenance（运行时回归维护，默认）与 optimization（独立验证集严格优化）双路径。
+# 可用 python -m weyra.skill_replay init-manifest --project . --manifest .weyra/validation/evidence.json 初始化空清单。
 # 每题必填 skill_id、role（affected / protected）、split（development / validation / test）。
-# 独立 validation 用例决定晋升，经审核的会话回放仅可进入 development。
-# 同一技能的 validation 输入须独立于历史 development，包含已归档开发题。
+# maintenance 路径允许空 validation 清单与零预设创建新技能，经人工审批后要求当前修复题由失败转通过且全量回归零退化；
+# optimization 路径复用 SkillOpt evaluate_gate()，要求非空独立 validation 窗口并严格提升分数。
+# 同一技能的 validation / test 输入须与历史 development（含已归档）及彼此隔离。
 # 原任务缺少回放输入时，用 python -m weyra.skill_replay approve --reconstruction-json PATH
 # 提交独立任务与固定输入，并通过现有审批参数提供验收标准。完整示例见 docs/skill-evolution.md。
 # 确定性断言直接评分。含主观 development 或 validation 用例时配置 [routes.skill_judge]。
@@ -51,6 +53,7 @@ summary_mode = "dsh_checkpoint"
 # max_output_tokens = 512
 # [skill_evolution]
 # enabled = true
+# mode = "maintenance"        # maintenance | optimization
 # validation_manifest = ".weyra/validation/evidence.json"
 # judge_route = "skill_judge"
 # lr_scheduler = "constant"   # constant | linear | cosine | autonomous

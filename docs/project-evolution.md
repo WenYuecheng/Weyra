@@ -1,6 +1,6 @@
 # Weyra 项目演进与更新报告
 
-**维护基线**：`0.1.4` · **最新更新**：2026-12-06 · **定位**：面向持续演进的公开里程碑与架构变更记录
+**维护基线**：`0.1.4` · **最新更新**：2026-12-07 · **定位**：面向持续演进的公开里程碑与架构变更记录
 
 > 本文档按时间线汇总 Weyra 自立项以来的核心架构演进、关键修复与验证口径，供后续版本更新持续追加。技能演进机制与 Aider Polyglot 逐语言评测细则见专篇 [技能演进技术报告与评测](skill-evolution.md)。
 
@@ -16,7 +16,8 @@
 | **Phase 4 · 技能演进重构与只读审计** | 2026-11-26 ~ 11-29 | `d5f5c86` → `6cada82` → `139621c` | 引入固定版本 SkillOpt / SkillDiff 移植模块，收敛自研技能核心（−30.0%），落地 `**[FOCUS]**` 护栏、`/<skill-name>` 显式调用、验证错误隔离与 SQLite 只读轨迹审计 |
 | **Phase 5 · 分支摘要与记忆系统修复** | 2026-12-02 ~ 12-03 | `3a85c5b` · `d83755b` | 新增 `/branch` 离开路径摘要与恢复卡片，改进记忆召回、证据溯源、后台复盘与并发写入，并补齐终端取消和旧版读取兼容 |
 | **Phase 6 · 技能验证发布与先验识别** | 2026-12-03 | [`83785fe`](https://github.com/WenYuecheng/Weyra/commit/83785feb32995257ac4778cf6179be74c3e0bc84) | 固定维护目标和候选字节，收紧晋升门禁与发布恢复，加入有界决策历史和 SkillDiff 标注预览 |
-| **Phase 7 · 技能级回归与发布复核** | 2026-12-04 ~ 12-06 | [`77ecde5`](https://github.com/WenYuecheng/Weyra/commit/77ecde5bc8bb1e0ef987e60d1dd5e5737399b5d4) · [`6e1f89f`](https://github.com/WenYuecheng/Weyra/commit/6e1f89f0178279373f15393f4aad08a86765d4f0) · [反馈重建](skill-evolution.md#会话回放审批复跑与容量治理) | 冻结技能级开发与验证窗口，发布前复核证据，接入公开原生判题入口，并支持以人工重建用例验证原候选 |
+| **Phase 7 · 技能级回归与发布复核** | 2026-12-04 ~ 12-06 | [`77ecde5`](https://github.com/WenYuecheng/Weyra/commit/77ecde5bc8bb1e0ef987e60d1dd5e5737399b5d4) · [`6e1f89f`](https://github.com/WenYuecheng/Weyra/commit/6e1f89f0178279373f15393f4aad08a86765d4f0) · [`72be2da`](https://github.com/WenYuecheng/Weyra/commit/72be2da) | 冻结技能级开发与验证窗口，发布前复核证据，接入公开原生判题入口，并支持以人工重建用例验证原候选 |
+| **Phase 8 · 双路径技能演进重构** | 2026-12-07 | [双路径架构](skill-evolution.md#有界编辑专家条款与双路径发布) · [V2 验收矩阵](../tests/test_skill_maintenance_v2.py) | 分离 `maintenance`（默认）与 `optimization` 双路径；支持空清单 `init-manifest` 与零预设新技能创建；移除 `2/4` 题上限，落地 fail-fast 修复、干净业务级 `known_baseline_failures`、全清单 `test` 防泄漏与发布锁全量回归防跳过复核 |
 
 ---
 
@@ -111,9 +112,22 @@
 - 12 月 5 日本地复验覆盖审批撤销与发布互斥、候选溯源、旧草稿复用与审计失败重试、复跑预算和原生验证器判定。新增 5 道公开留出题的配对入口，继续使用固定版本的上游 runner 与验证器。 [回归测试](../tests/test_skill_evolution_closing.py) · [公开评测适配](../benchmarks/skills_eval/public_adapters.py)
 - 12 月 6 日补齐无法自动回放的反馈入口。维护者可为原候选补充独立复现输入并审批复跑，来源可追溯。独立验证拒绝与历史开发题精确重复的输入，发布锁内再核对一次。 [回放与审批](skill-evolution.md#会话回放审批复跑与容量治理)
 
+### Phase 8 · 双路径技能演进重构（2026-12-07）
+
+- **改进原因**：`72be2da` 将离线固定数据集上的严格优化门禁（SkillOpt `evaluate_gate()`）直接绑定到每一次运行时反馈修复，导致 5 个实际工程阻塞：空清单 / 零预设验证题无法启动维护与新技能创建；每技能 `2` 开发 / `4` 验证人为题数硬上限；独立验证集饱和后 `no_validation_gain` 停滞；历史业务失败阻断无关修复；`test` 留出集防污染与发布锁内同技能全量回归防跳过复核缺失。
+- **核心改动**：
+  - **双路径配置与模式绑定**：[config.py](../weyra/config.py) 在 `[skill_evolution]` 新增 `mode`（默认 `"maintenance"`，可选 `"optimization"`）；[online_skill_evolution.py](../weyra/online_skill_evolution.py) 与 [skill_evolution.py](../weyra/skill_evolution.py) 在暂存元数据、审计事件与验证报告中双向绑定 `evolution_mode`，阻断篡改或降级；无 `evolution_mode` 字段的历史草稿在 `resume_draft()` 中默认按严格 `optimization` 恢复，绝不静默降级。
+  - **空清单初始化与零预设演进**：[skill_replay.py](../weyra/skill_replay.py) 新增排他写入的 `init-manifest` 子命令；[skill_judge.py](../weyra/skill_judge.py) 与 [skill_evolution.py](../weyra/skill_evolution.py) 在 `maintenance` 模式下允许空验证清单、仅 `protected` 验证清单及零预设 `create` 新技能（保留命名校验、归因校验、禁止优化器新增 `**[FOCUS]**` 与空基线已通过防刷分），空验证窗口分数显式输出 `null`。
+  - **移除 `2/4` 题数上限并保留防洪与缓存边界**：移除 `MAX_DEV_CASES_PER_SKILL` / `MAX_VAL_CASES_PER_SKILL`，完整保留待审草稿上限（每技能 10 / 项目 100）、验证缓存上限（64 条 / 2 MiB）、`EXECUTOR_VERSION`、`SCORING_VERSION` 与两个 vendor 目录（`weyra/skillopt_vendor/`、`weyra/skilldiff_vendor/`）零改动。
+  - **fail-fast 修复与干净业务级 `known_baseline_failures`**：`maintenance` 模式在 `evaluate()` 中先仅执行 `required_repair_case_ids`（旧版已通过或候选失败时历史回归调用为 0，通过后不重复执行当前题）；禁止给带暂存候选的修复草稿标注 `role="protected"`（`invalid_required_repair_role`）；仅非 `protected`、零硬失败、归因完整、无执行异常且裁判一致的旧/新双失败记入 `known_baseline_failures`，并在 `verify_validation_report()` 独立重算防伪造。
+  - **全清单防泄漏与发布锁防跳过**：新增 `_test_overlaps()` 与 `_manifest_split_overlaps()` 覆盖 `development`（含已归档）、`validation` 与 `test` 全清单查重；当前轮次去重若命中 `role="protected"` 验证题直接以 `protected_validation_overlap` 暂缓，绝不静默跳过；发布锁内按当前技能重查完整 `validation` 与 `development` 窗口，并发增删改返回 `deferred`（`regression_window_drifted` / `validation_window_drifted`），无关技能变更不互相阻塞。
+  - **连续 3 轮离线写作演示**：[demos.py](../weyra/demos.py) 升级为连续 3 轮运行时维护（`1.0.0 → 1.0.1 → 1.0.2 → 1.0.3` 后回滚 `1.0.4`），直接覆盖饱和验证集后继续演进与突破旧 2 题开发上限。
+- **验证记录**：新增 17 项 V2 验收测试 [`tests/test_skill_maintenance_v2.py`](../tests/test_skill_maintenance_v2.py)（改前 `72be2da` 基线 17/17 failed，改后 17/17 passed）；全量 pytest **192 passed**、Ruff、`benchmarks/reliability/run_suite.py`、`benchmarks/polyglot/report.py`、`scripts/verify_source.py` 与 `python -m build` 全部通过。
+- **范围与已知边界**：取消 `2/4` 题上限后，长周期全量回归成本随活跃题数线性增长（当前由 20,000 Token 预算守卫 fail-closed 兜底与维护者手工 `archived: true` 治理，未自创抽样算法）；防泄漏指纹基于精确与路径规范化匹配，不含语义改写去重；真实模型长程泛化尚待外部公开基准（如 SkillLearnBench 配对评测）实测。
+
 ## 当前基线验收汇总
 
-12 月 6 日合并前通过 **175 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟及零 API 可靠性基准。wheel 与源码包均构建成功，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 5 日的前一基线通过 166 项用例。TUI 回归需要安装 `[tui]`。
+12 月 7 日双路径重构后通过 **192 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟（含 3 轮连续离线写作演示）及零 API 可靠性基准。wheel 与源码包均构建成功，两个上游 vendor 目录零改动，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 6 日的前一基线通过 175 项用例。TUI 回归需要安装 `[tui]`。
 
 - 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
@@ -122,6 +136,7 @@
 - 技能发现、演进护栏、验证缓存、回滚归档及 SkillDiff 回归（52 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
 - 技能级选题、双窗口发布证据、回放审核、验证清单访问隔离和基准适配（36 项）：[`tests/test_skill_scoped_regression.py`](../tests/test_skill_scoped_regression.py)
 - 回放与人工重建、发布并发、预算及公开评测配对（33 项）：[`tests/test_skill_evolution_closing.py`](../tests/test_skill_evolution_closing.py)
+- 双路径演进（`maintenance` / `optimization`）、空清单与新技能创建、fail-fast 修复、全清单 `test` 防泄漏及历史草稿兼容回归（17 项）：[`tests/test_skill_maintenance_v2.py`](../tests/test_skill_maintenance_v2.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)
 

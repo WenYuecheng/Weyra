@@ -155,8 +155,16 @@ License: MIT (see upstream repository `LICENSE`).
 
 ## Research Design References (Non-Ported)
 
-- **SkillHone** (Tencent, EMNLP 2026 Industry Track, arXiv:2606.08671):
-  conceptual reference for persistent decision history retrieval in `weyra/skill_evolution.py`.
+- **SkillHone** (Tencent, EMNLP 2026 Industry Track, arXiv:2606.08671, commit `773d54d`):
+  workflow and conceptual reference for separating runtime issue-driven maintenance
+  (`maintenance`) from independent benchmark-driven optimization (`optimization`),
+  as well as persistent decision history retrieval in `weyra/skill_evolution.py`.
+  No upstream SkillHone stores (`IssueStore` / `PRStore` / `WikiStore`) are ported.
+- **Alibaba `skill-up` regression maintenance workflow** (`4eac9f12`,
+  `skills/skill-up/references/update.md`):
+  workflow reference for runtime `maintenance` gate criteria (current failing
+  regression case flips fail -> pass with zero regression on existing cases,
+  without requiring strict validation gain on saturated validation sets).
 - **LifecycleSkillBench** (arXiv:2611.39662):
   conceptual reference for separating `affected` repair cases from `protected`
-  retention cases in `weyra/skill_judge.py` (CoordinateClosure is not ported).
+  retention cases in `weyra/skill_judge.py` (`CoordinateClosure` is not ported).

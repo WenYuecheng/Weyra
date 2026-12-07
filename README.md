@@ -10,12 +10,12 @@
 
 </div>
 
-Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和会话状态写成可查询的执行记录。Agent 按需加载 `SKILL.md`，在后台根据反馈生成有界补丁。维护者可以核对自动采集的回放输入，也可以为多轮或外部工具任务重建回归用例。技能更新通过开发回归和独立验证后发布，发布和回滚都有版本快照及审计记录。
+Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和会话状态写成可查询的执行记录。Agent 按需加载 `SKILL.md`，在后台根据反馈生成有界补丁。维护者可以核对自动采集的回放输入，也可以为多轮或外部工具任务重建回归用例。技能演进区分 `maintenance`（运行时故障驱动维护，默认）与 `optimization`（独立验证集严格优化）两条路径，发布和回滚都有版本快照及审计记录。
 
 | 已验证的能力 | 结果 |
 | --- | --- |
+| **双路径维护与复跑** | 零 API 回归覆盖空清单初始化、零预设维护与新技能创建、fail-fast 当前修复、饱和验证集后连续 3 轮演进（`1.0.0 → 1.0.3` 及回滚 `1.0.4`）与全清单 `test` 防泄漏；审批后 `resume` 调用优化器 0 次。 |
 | **技能级回归门禁** | 零 API 的 6 个合成场景中，旧门禁误晋升 3 次，技能级门禁误晋升 0 次。两组各晋升 1 次有效补丁。 |
-| **反馈审批与复跑** | 离线端到端回归覆盖从缺失快照到人工重建、双臂验证和原候选发布的完整流程，审批后复跑调用优化器 0 次。 |
 | **技能演进护栏** | 离线 30 轮脚本压测保留 **4/4 条专家条款**，拦截 **6 次**条款删除与 **23 次**退化或无增益提议，晋升 **1 次**有效补丁。确定性门禁产生 **0 次裁判请求**，复用 **46 条**验证结果。 |
 | **五语言编码修复** | GLM-5.3-Flash、最多两次提交，168 道最终有效配对题上 **122/168 对 110/168**，净增 **12 道**。首轮失败后的修复率为 **60.98% 对 50.41%**。 |
 | **故障恢复与治理** | **6/6 类**离线故障注入通过，覆盖技能发布中断、工具中断、并发写入、附属文件漂移、审批策略变化和重启后预算恢复。 |
@@ -34,7 +34,7 @@ flowchart LR
     agent --> tools["工具管道<br/>参数校验 · 权限审批 · 执行"]
     agent --> state["SQLite 会话<br/>事件 · 检查点 · 领域投影"]
     agent --> memory["项目记忆<br/>Markdown · 召回 · 证据溯源"]
-    state --> evolution["后台技能维护<br/>有界补丁 · 反馈审批 · 独立验证"]
+    state --> evolution["后台技能维护<br/>有界补丁 · 反馈审批 · 双路径门禁"]
     evolution --> skills["SKILL.md 技能库"]
     skills --> agent
     classDef entry fill:#e8eefb,stroke:#48659a,color:#102441
@@ -49,7 +49,7 @@ flowchart LR
 
 - **长任务执行。** 执行循环支持轮中指令、后续队列、取消传播和有界重试。结构化检查点与工具长结果外置帮助保留任务约束，会话分支、领域投影和目标恢复让长任务可继续。
 - **工具与成本治理。** 模型按用途路由，调用前预留 Token、调用次数和费用并按返回用量结算。工具通过统一管道执行参数校验、读写协调、审批后重检及可选多文件补丁。
-- **受控技能演进。** 模型从 `<available_skills>` 取摘要，按需加载正文和资源，用户可在任务正文中用 `/<skill-name>` 显式调用。Weyra 将 SkillOpt 的编辑原语与验证门控、SkillDiff 的专家条款标注接入会话、权限、预算和版本存储。SQLite 只读审计可以核查技能暴露、激活与工具执行。
+- **受控技能演进。** 模型从 `<available_skills>` 取摘要，按需加载正文和资源，用户可在任务正文中用 `/<skill-name>` 显式调用。Weyra 将 SkillOpt 的编辑原语与严格优化门控、SkillDiff 的专家条款标注接入会话、权限、预算和版本存储，并按 `maintenance`（运行时故障驱动维护，默认）与 `optimization`（独立数据集严格优化）双路径运行。SQLite 只读审计可以核查技能暴露、激活与工具执行。
 
 ## 快速上手
 
@@ -73,7 +73,7 @@ weyra demo --scenario writing --offline --project /tmp/weyra-writing
 python -m examples.sdk_service
 ```
 
-离线演示由脚本模型响应驱动，调用真实工具、会话和权限组件。TUI 启动后可输入“读取 `.weyra/demo-fixture.txt` 并报告结果”。写作演示将“所有写作结论先行”更新为“正式汇报先给结论，故事遵循叙事需要”，然后发布新版本并演示回滚。
+离线演示由脚本模型响应驱动，调用真实工具、会话和权限组件。TUI 启动后可输入“读取 `.weyra/demo-fixture.txt` 并报告结果”。写作演示在离线模式下连续完成 3 轮运行时维护（`1.0.0 → 1.0.1 → 1.0.2 → 1.0.3`，依次补充叙事例外、自然对白与正式汇报风险小节，验证饱和后继续演进并突破原 2 题开发上限）后演示原子回滚（`1.0.4`）。
 
 ### 接入模型与使用技能
 
@@ -87,9 +87,9 @@ weyra --project . --ui tui
 weyra "阅读项目并总结核心执行链路" --project .
 ```
 
-将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护需要具备编辑权限的会话与项目内固定清单。清单里的每条用例需声明 `skill_id`、`role`、`split`。反馈用例经审批后进入 `development`，正式晋升还须通过独立的 `validation`。
+将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护需要具备编辑权限的会话与项目内验证清单（可用 `python -m weyra.skill_replay init-manifest --project . --manifest .weyra/validation/evidence.json` 初始化空清单）。清单用例声明 `skill_id`、`role`、`split`；默认 `maintenance` 模式允许空验证集或饱和验证集下继续演进，要求当前修复题由失败转通过且全量历史回归与现有验证零退化，`optimization` 模式保留 SkillOpt 独立验证集严格分数提升门禁。
 
-用 `python -m weyra.skill_replay list --status pending` 查看待审反馈。原任务缺少可回放输入时，用 `approve --reconstruction-json PATH` 提交独立任务和固定输入，并附上明确的验收标准。审批后用相同草稿 ID 执行 `resume`。 [完整命令与清单示例](docs/skill-evolution.md#运行与复现) · [路由模板](weyra.example.toml) · [环境变量模板](.env.example)
+用 `python -m weyra.skill_replay list --status pending` 查看待审反馈，用 `approve` 补充断言并登记为 `development`（原任务缺少可回放输入时附 `--reconstruction-json PATH`），审批后用相同草稿 ID 执行 `resume` 验证并发布（0 次优化器调用）。 [完整命令与清单示例](docs/skill-evolution.md#运行与复现) · [路由模板](weyra.example.toml) · [环境变量模板](.env.example)
 
 可以独立运行 `python -m weyra.skilldiff_offline`，用 `main` 和显式 `skill_judge` 路由生成专家条款标注预览。缓存支持续跑。添加 `--apply` 后，先检查目标技能是否有可用的独立验收用例，再运行识别和发布验证。[命令与试点记录](docs/skill-evolution.md#离线-skilldiff-先验识别)
 
