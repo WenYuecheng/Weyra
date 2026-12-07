@@ -1217,7 +1217,13 @@ def test_p1_duplicate_feedback_reuse_and_seen_task_copy_in_manifest_resume_clean
             assert draft_after["prepared_candidate"]["source_turn_id"] == "turn-dup-1"
             assert draft_after["prepared_candidate"]["event_id"] == "ev-dup-1"
 
-            # Approve & resume: must NOT fail with source_turn_id mismatch OR validation_window_drifted!
+            # Approving while seen_copy_case is still active in validation must be rejected so Round 2
+            # cannot stall on validation_development_overlap; once archived, approve & resume succeed!
+            with pytest.raises(ValueError, match="overlaps active validation case v-copy-of-seen"):
+                store.drafts.approve(
+                    draft_id, manifest, split="development", role="affected", expected_artifacts={"out.txt": "ok"}
+                )
+            archive_manifest_case(manifest, "v-copy-of-seen")
             store.drafts.approve(
                 draft_id, manifest, split="development", role="affected", expected_artifacts={"out.txt": "ok"}
             )

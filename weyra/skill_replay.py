@@ -165,6 +165,7 @@ class ReplayWindow:
     version: str
     payload: str
     reason: str = ""
+    excluded_validation_case_ids: tuple[str, ...] = ()
 
     @property
     def cases(self) -> list[dict]:
@@ -573,19 +574,22 @@ class ReplayDraftStore:
             live_cases = _manifest_cases(manifest, require_scoped=True)
             reconstructed = case.get("replay_kind") == "reconstructed"
             case_fp = _task_fingerprint(case, normalize_paths=True)
-            frozen_ids = (draft.get("prepared_candidate") or {}).get("ordered_case_ids")
             for existing in live_cases:
                 if existing["skill_id"] != case["skill_id"] or existing.get("archived") is True:
                     continue
-                if existing["split"] == "test" and _task_fingerprint(existing, normalize_paths=True) == case_fp:
+                if _task_fingerprint(existing, normalize_paths=True) != case_fp:
+                    continue
+                if existing["split"] == "test":
                     raise ValueError(f"Replay case overlaps test case {existing['id']}")
-                if (
-                    reconstructed
-                    and existing["split"] == "validation"
-                    and (frozen_ids is None or existing["id"] in frozen_ids)
-                    and _task_fingerprint(existing, normalize_paths=True) == case_fp
-                ):
-                    raise ValueError(f"Reconstruction overlaps validation case {existing['id']}")
+                if existing["split"] == "validation":
+                    if existing.get("role") == "protected":
+                        raise ValueError(f"Replay case overlaps protected validation case {existing['id']}")
+                    if reconstructed:
+                        raise ValueError(f"Reconstruction overlaps validation case {existing['id']}")
+                    raise ValueError(
+                        f"Replay case overlaps active validation case {existing['id']}; "
+                        "archive it first with archive-case before approving"
+                    )
             cases = manifest[case_key]
             registered = next((
                 existing for existing in cases

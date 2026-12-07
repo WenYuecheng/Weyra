@@ -32,11 +32,13 @@ from weyra.skill_judge import (
     MAX_CACHE_ENTRIES,
     SCORING_VERSION,
     SkillValidationGate,
+    _task_fingerprint,
     verify_validation_report,
 )
 from weyra.skill_replay import (
     MAX_PENDING_DRAFTS_PER_SKILL,
     MAX_PENDING_DRAFTS_PROJECT,
+    archive_manifest_case,
     build_replay_draft,
     main as replay_cli_main,
 )
@@ -1191,6 +1193,217 @@ def test_e2_focus_violation_thanks_discard_pending_caps_and_unchanged_cache_cons
             )
             assert r_thanks["status"] == "discarded"
             assert store.drafts.list() == []
+        finally:
+            await rt.close()
+
+    asyncio.run(run())
+
+
+def test_c4_cross_skill_empty_validation_windows_isolate_excluded_metadata(tmp_path, monkeypatch):
+    _write_skill(tmp_path, "alpha", "Alpha baseline.")
+    _write_skill(tmp_path, "beta", "Beta baseline.")
+    skills = SkillStore(tmp_path, skill_dirs=[])
+    store = EvolutionStore(skills)
+    old_a = skills.load("alpha")
+    old_b = skills.load("beta")
+    cand_a = store.apply(
+        "alpha", [{"op": "append", "content": "Alpha fix."}],
+        base_hash=old_a.content_hash, permission_mode="acceptEdits", _prepare_only=True,
+    )
+    cand_b = store.apply(
+        "beta", [{"op": "append", "content": "Beta fix."}],
+        base_hash=old_b.content_hash, permission_mode="acceptEdits", _prepare_only=True,
+    )
+    v_alpha = _scoped_case("v-alpha", "alpha", role="affected", split="validation")
+    d_alpha = _scoped_case("d-alpha", "alpha", role="affected", split="development", files={"in.txt": "alpha-dev"})
+    d_beta = _scoped_case("d-beta", "beta", role="affected", split="development", files={"in.txt": "beta-dev"})
+    manifest = tmp_path / "cases.json"
+    manifest.write_text(json.dumps({"scoped": True, "cases": [v_alpha, d_alpha, d_beta]}), encoding="utf-8")
+    rt, _, _ = _offline_runtime(include_judge=False)
+    gate = SkillValidationGate(rt, Budget(), manifest)
+
+    async def exec_case(snap, case, context=None):
+        passed = snap not in (old_a, old_b)
+        return _arm_result(snap, case, passed=passed)
+
+    monkeypatch.setattr(gate, "_execute_case", exec_case)
+
+    async def run():
+        try:
+            # Alpha excludes v-alpha -> empty validation window; Beta has 0 validation cases -> same empty hash!
+            plan_a = gate.resolve_plan(
+                "alpha",
+                splits=("validation",),
+                exclude_task_fingerprint=_task_fingerprint(v_alpha, normalize_paths=True),
+                allow_empty=True,
+                require_affected=False,
+            )
+            plan_b = gate.resolve_plan(
+                "beta",
+                splits=("validation",),
+                allow_empty=True,
+                require_affected=False,
+            )
+            assert plan_a.cases == [] and plan_b.cases == []
+            assert plan_a.version == plan_b.version
+
+            dev_a = gate.resolve_plan("alpha", splits=("development",))
+            dev_b = gate.resolve_plan("beta", splits=("development",))
+
+            rep_b = await gate.evaluate(
+                old_b, cand_b, plan=plan_b, development_plan=dev_b,
+                required_repair_case_ids=("d-beta",), mode="maintenance",
+            )
+            assert rep_b["approved"] is True
+            assert "excluded_validation_case_ids" not in rep_b
+
+            rep_a = await gate.evaluate(
+                old_a, cand_a, plan=plan_a, development_plan=dev_a,
+                required_repair_case_ids=("d-alpha",), mode="maintenance",
+            )
+            assert rep_a["approved"] is True
+            assert rep_a.get("excluded_validation_case_ids") == ["v-alpha"]
+
+            # Archiving v-alpha and resolving alpha again without exclusion must NOT leak stale v-alpha!
+            archive_manifest_case(manifest, "v-alpha")
+            plan_a_clean = gate.resolve_plan(
+                "alpha", splits=("validation",), allow_empty=True, require_affected=False
+            )
+            assert plan_a_clean.version == plan_a.version
+            rep_a_clean = await gate.evaluate(
+                old_a, cand_a, plan=plan_a_clean, development_plan=dev_a,
+                required_repair_case_ids=("d-alpha",), mode="maintenance",
+            )
+            assert rep_a_clean["approved"] is True
+            assert "excluded_validation_case_ids" not in rep_a_clean
+        finally:
+            await rt.close()
+
+    asyncio.run(run())
+
+
+def test_d2_affected_validation_overlap_requires_explicit_archive_and_round2_unblocked(tmp_path, monkeypatch):
+    _write_skill(tmp_path, "writer", "Baseline.")
+    skills = SkillStore(tmp_path, skill_dirs=[])
+    store = EvolutionStore(skills)
+    v1_prot = {
+        "id": "v1-formal",
+        "skill_id": "writer",
+        "role": "protected",
+        "split": "validation",
+        "prompt": "Formal report prompt",
+        "files": {"formal.txt": "f=1"},
+        "expected_artifacts": {"out.txt": "ok"},
+    }
+    v2_aff = {
+        "id": "v2-story",
+        "skill_id": "writer",
+        "role": "affected",
+        "split": "validation",
+        "prompt": "Generate story out.txt",
+        "files": {"data.txt": "story=1"},
+        "expected_artifacts": {"out.txt": "ok"},
+    }
+    manifest = tmp_path / "cases.json"
+    manifest.write_text(json.dumps({"scoped": True, "cases": [v1_prot, v2_aff]}), encoding="utf-8")
+    rt, _, _ = _offline_runtime(include_judge=False)
+    gate = SkillValidationGate(rt, Budget(), manifest)
+
+    async def propose_r1(_):
+        return {"action": "apply", "name": "writer", "edits": [{"op": "append", "content": "R1_FIX"}]}
+
+    async def propose_r2(_):
+        return {"action": "apply", "name": "writer", "edits": [{"op": "append", "content": "R2_FIX"}]}
+
+    async def exec_case(snap, case, context=None):
+        cid = case["id"]
+        if cid == "v1-formal":
+            passed = True
+        elif "story" in case["prompt"]:
+            passed = "R1_FIX" in snap.body
+        else:
+            passed = "R2_FIX" in snap.body
+        return _arm_result(snap, case, passed=passed)
+
+    monkeypatch.setattr(gate, "_execute_case", exec_case)
+
+    async def run():
+        try:
+            # Round 1 feedback collides with active affected validation case v2-story.
+            prep1 = await store.maintain(
+                _replay_evidence(
+                    "turn-overlap-r1",
+                    user="Generate story out.txt",
+                    feedback="Fix story opening",
+                    files={"data.txt": "story=1", "out.txt": None},
+                ),
+                propose_r1,
+                permission_mode="acceptEdits",
+                validation_gate=gate,
+                event_id="ev-overlap-r1",
+            )
+            assert prep1["status"] == "deferred" and prep1["reason"] == "current_replay_not_approved"
+            assert prep1["ordered_case_ids"] == ["v1-formal"]
+            d1_id = prep1["replay_draft_id"]
+
+            # v2-story was NOT auto-archived or deleted!
+            m_before = manifest.read_text(encoding="utf-8")
+            assert any(c["id"] == "v2-story" and not c.get("archived") for c in json.loads(m_before)["cases"])
+
+            # Approving D1 while v2-story is still active in validation MUST fail cleanly without mutating state.
+            with pytest.raises(ValueError, match="overlaps active validation case v2-story"):
+                store.drafts.approve(d1_id, manifest, expected_artifacts={"out.txt": "ok"})
+            assert manifest.read_text(encoding="utf-8") == m_before
+            assert store.drafts.get(d1_id)["review"]["status"] == "pending"
+
+            # Manual draft overlapping active protected validation case v1-formal is also rejected loudly!
+            prot_draft = build_replay_draft(
+                tmp_path,
+                _replay_evidence(
+                    "turn-hit-prot-manual",
+                    user="Formal report prompt",
+                    files={"formal.txt": "f=1", "out.txt": None},
+                ),
+                skill_id="writer",
+            )
+            store.drafts.save(prot_draft)
+            with pytest.raises(ValueError, match="overlaps protected validation case v1-formal"):
+                store.drafts.approve(prot_draft["id"], manifest, expected_artifacts={"out.txt": "ok"})
+            store.drafts.set_status(prot_draft["id"], "rejected")
+
+            # Maintainer explicitly retires v2-story's holdout status via archive_manifest_case, then approves & resumes.
+            archive_manifest_case(manifest, "v2-story")
+            approved1 = store.drafts.approve(d1_id, manifest, expected_artifacts={"out.txt": "ok"})
+            assert approved1["status"] == "registered"
+
+            res1 = await store.resume_draft(d1_id, gate, permission_mode="acceptEdits")
+            assert res1["status"] == "updated", res1
+            assert res1["version"] == "1.0.1"
+            assert res1["ordered_case_ids"] == ["v1-formal"]
+
+            # Round 2: completely unrelated task MUST evolve cleanly with NO validation_development_overlap stall!
+            prep2 = await store.maintain(
+                _replay_evidence(
+                    "turn-overlap-r2",
+                    user="Generate unrelated summary out.txt",
+                    feedback="Fix summary format",
+                    files={"summary.txt": "s=2", "out.txt": None},
+                ),
+                propose_r2,
+                permission_mode="acceptEdits",
+                validation_gate=gate,
+                event_id="ev-overlap-r2",
+            )
+            assert prep2["status"] == "deferred" and prep2["reason"] == "current_replay_not_approved", prep2
+            assert prep2["ordered_case_ids"] == ["v1-formal"]
+            d2_id = prep2["replay_draft_id"]
+
+            store.drafts.approve(d2_id, manifest, expected_artifacts={"out.txt": "ok"})
+            res2 = await store.resume_draft(d2_id, gate, permission_mode="acceptEdits")
+            assert res2["status"] == "updated", res2
+            assert res2["version"] == "1.0.2"
+            assert len(res2["validation_report"]["development_per_case"]) == 2
+            assert [r["id"] for r in res2["validation_report"]["per_case"]] == ["v1-formal"]
         finally:
             await rt.close()
 

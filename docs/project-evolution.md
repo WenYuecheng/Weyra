@@ -120,14 +120,14 @@
   - **空清单初始化与零预设演进**：[skill_replay.py](../weyra/skill_replay.py) 新增排他写入的 `init-manifest` 子命令；[skill_judge.py](../weyra/skill_judge.py) 与 [skill_evolution.py](../weyra/skill_evolution.py) 在 `maintenance` 模式下允许空验证清单、仅 `protected` 验证清单及零预设 `create` 新技能（保留命名校验、归因校验、禁止优化器新增 `**[FOCUS]**` 与空基线已通过防刷分），空验证窗口分数显式输出 `null`。
   - **移除 `2/4` 题数上限并保留防洪与缓存边界**：移除 `MAX_DEV_CASES_PER_SKILL` / `MAX_VAL_CASES_PER_SKILL`，完整保留待审草稿上限（每技能 10 / 项目 100）、验证缓存上限（64 条 / 2 MiB）、`EXECUTOR_VERSION`、`SCORING_VERSION` 与两个 vendor 目录（`weyra/skillopt_vendor/`、`weyra/skilldiff_vendor/`）零改动。
   - **fail-fast 修复与干净业务级 `known_baseline_failures`**：`maintenance` 模式在 `evaluate()` 中先仅执行 `required_repair_case_ids`（旧版已通过或候选失败时历史回归调用为 0，通过后不重复执行当前题）；禁止给带暂存候选的修复草稿标注 `role="protected"`（`invalid_required_repair_role`）；仅非 `protected`、零硬失败、归因完整、无执行异常且裁判一致的旧/新双失败记入 `known_baseline_failures`，并在 `verify_validation_report()` 独立重算防伪造。
-  - **全清单防泄漏与发布锁防跳过**：新增 `_test_overlaps()` 与 `_manifest_split_overlaps()` 覆盖 `development`（含已归档）、`validation` 与 `test` 全清单查重；当前轮次去重若命中 `role="protected"` 验证题直接以 `protected_validation_overlap` 暂缓，绝不静默跳过；发布锁内按当前技能重查完整 `validation` 与 `development` 窗口，并发增删改返回 `deferred`（`regression_window_drifted` / `validation_window_drifted`），无关技能变更不互相阻塞。
+  - **全清单防泄漏、活跃验证重叠治理与发布锁防跳过**：新增 `_test_overlaps()` 与 `_manifest_split_overlaps()` 覆盖 `development`（含已归档）、`validation` 与 `test` 全清单查重；当前轮次去重若命中 `role="protected"` 验证题直接以 `protected_validation_overlap` 暂缓，绝不静默跳过；`approve()` 拒绝与活跃 `validation`（含被本轮排除的 `affected` 题）直接重叠登记，要求先经 `archive-case` 显式解除留出资格以免阻塞后续轮次；`ReplayWindow` 与 `_excluded_by_window` 复用技能/窗口身份绑定，避免跨技能空窗口元数据串用；发布锁内按当前技能重查完整 `validation` 与 `development` 窗口，并发增删改返回 `deferred`（`regression_window_drifted` / `validation_window_drifted`），无关技能变更不互相阻塞。
   - **连续 3 轮离线写作演示**：[demos.py](../weyra/demos.py) 升级为连续 3 轮运行时维护（`1.0.0 → 1.0.1 → 1.0.2 → 1.0.3` 后回滚 `1.0.4`），直接覆盖饱和验证集后继续演进与突破旧 2 题开发上限。
-- **验证记录**：新增 17 项 V2 验收测试 [`tests/test_skill_maintenance_v2.py`](../tests/test_skill_maintenance_v2.py)（改前 `72be2da` 基线 17/17 failed，改后 17/17 passed）；全量 pytest **192 passed**、Ruff、`benchmarks/reliability/run_suite.py`、`benchmarks/polyglot/report.py`、`scripts/verify_source.py` 与 `python -m build` 全部通过。
+- **验证记录**：新增 19 项 V2 验收测试 [`tests/test_skill_maintenance_v2.py`](../tests/test_skill_maintenance_v2.py)（含跨轮重叠恢复与跨技能空窗口隔离，改前复现失败、改后全部通过）；全量 pytest **194 passed**、Ruff、`benchmarks/reliability/run_suite.py`、`benchmarks/polyglot/report.py`、`scripts/verify_source.py` 与 `python -m build` 全部通过。
 - **范围与已知边界**：取消 `2/4` 题上限后，长周期全量回归成本随活跃题数线性增长（当前由 20,000 Token 预算守卫 fail-closed 兜底与维护者手工 `archived: true` 治理，未自创抽样算法）；防泄漏指纹基于精确与路径规范化匹配，不含语义改写去重；真实模型长程泛化尚待外部公开基准（如 SkillLearnBench 配对评测）实测。
 
 ## 当前基线验收汇总
 
-12 月 7 日双路径重构后通过 **192 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟（含 3 轮连续离线写作演示）及零 API 可靠性基准。wheel 与源码包均构建成功，两个上游 vendor 目录零改动，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 6 日的前一基线通过 175 项用例。TUI 回归需要安装 `[tui]`。
+12 月 7 日双路径重构与边界修补后通过 **194 项 pytest 用例**、Ruff、`git diff --check`、源码与 TUI 冒烟（含 3 轮连续离线写作演示）及零 API 可靠性基准。wheel 与源码包均构建成功，两个上游 vendor 目录零改动，并核对了随包分发的 Alibaba `skill-up` Apache 2.0 许可证。12 月 6 日的前一基线通过 175 项用例。TUI 回归需要安装 `[tui]`。
 
 - 分支摘要、凭据筛查和终端取消回归（7 项）：[`tests/test_branch_summary.py`](../tests/test_branch_summary.py)
 - 记忆存储、并发锁与安全边界回归（24 项）：[`tests/test_memory_store.py`](../tests/test_memory_store.py)
@@ -136,7 +136,7 @@
 - 技能发现、演进护栏、验证缓存、回滚归档及 SkillDiff 回归（52 项）：[`tests/test_skill_evolution_2026.py`](../tests/test_skill_evolution_2026.py)
 - 技能级选题、双窗口发布证据、回放审核、验证清单访问隔离和基准适配（36 项）：[`tests/test_skill_scoped_regression.py`](../tests/test_skill_scoped_regression.py)
 - 回放与人工重建、发布并发、预算及公开评测配对（33 项）：[`tests/test_skill_evolution_closing.py`](../tests/test_skill_evolution_closing.py)
-- 双路径演进（`maintenance` / `optimization`）、空清单与新技能创建、fail-fast 修复、全清单 `test` 防泄漏及历史草稿兼容回归（17 项）：[`tests/test_skill_maintenance_v2.py`](../tests/test_skill_maintenance_v2.py)
+- 双路径演进（`maintenance` / `optimization`）、空清单与新技能创建、fail-fast 修复、全清单 `test`/活跃 `validation` 防泄漏、跨技能空窗口隔离及历史草稿兼容回归（19 项）：[`tests/test_skill_maintenance_v2.py`](../tests/test_skill_maintenance_v2.py)
 - 只读轨迹审计回归（3 项）：[`tests/test_trace_audit.py`](../tests/test_trace_audit.py)
 - 零 API 故障注入（6/6）与 30 轮演进套件集成回归（1 项）：[`tests/test_reliability_benchmarks.py`](../tests/test_reliability_benchmarks.py)
 

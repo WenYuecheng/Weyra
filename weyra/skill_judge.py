@@ -392,7 +392,9 @@ class SkillValidationGate:
         self._best_by_skill: dict[tuple, tuple[str, float, int]] = {}
         self._step_by_skill: dict[tuple, int] = {}
         self._issued_windows: dict[tuple[str, str, tuple[str, ...]], str] = {}
-        self._excluded_by_window: dict[str, tuple[str, ...]] = {}
+        self._excluded_by_window: dict[
+            tuple[str, str, tuple[str, ...], tuple[str, ...]], tuple[str, str]
+        ] = {}
 
     def _read_manifest(self) -> dict:
         if self._manifest_path is not None:
@@ -533,12 +535,16 @@ class SkillValidationGate:
                 except (ValueError, TypeError):
                     reason = "missing_skill_judge_route"
         result = ReplayWindow(
-            _digest(selected), json.dumps(selected, ensure_ascii=False, sort_keys=True), reason
+            _digest(selected),
+            json.dumps(selected, ensure_ascii=False, sort_keys=True),
+            reason,
+            excluded_validation_case_ids=tuple(excluded_validation_ids),
         )
         if not reason:
             self._issued_windows[(result.version, skill_name or "", split_tuple)] = window.version
-            if excluded_validation_ids:
-                self._excluded_by_window[result.version] = tuple(excluded_validation_ids)
+            self._excluded_by_window[
+                (result.version, skill_name or "", split_tuple, result.excluded_validation_case_ids)
+            ] = (exclude_turn_id or "", exclude_task_fingerprint or "")
         return result
 
     def verify_independent_inputs(
@@ -569,6 +575,9 @@ class SkillValidationGate:
             raise ValueError(f"Unknown evolution mode: {mode!r}")
         if (plan.version, skill_name, ("validation",)) not in self._issued_windows:
             raise ValueError("Validation window was not issued by this gate")
+        plan_excluded = tuple(getattr(plan, "excluded_validation_case_ids", ()))
+        if (plan.version, skill_name, ("validation",), plan_excluded) not in self._excluded_by_window:
+            raise ValueError("Validation window exclusion metadata was not issued by this gate")
         if plan.version != _digest(plan.cases):
             raise ValueError("Frozen validation window digest mismatch")
         if mode == "optimization" and not plan.cases:
@@ -591,7 +600,12 @@ class SkillValidationGate:
                 allow_empty=(mode == "maintenance"),
                 require_affected=(mode == "optimization"),
             )
-            if live_val.reason or plan.version != live_val.version or plan.payload != live_val.payload:
+            if (
+                live_val.reason
+                or plan.version != live_val.version
+                or plan.payload != live_val.payload
+                or plan_excluded != live_val.excluded_validation_case_ids
+            ):
                 raise ValueError("Validation window does not match the gate manifest")
             live_dev = self.resolve_plan(
                 skill_name,
@@ -844,7 +858,14 @@ class SkillValidationGate:
             plan = self.resolve_plan(candidate.name)
         cases = plan.cases if plan is not None else self.cases
         manifest_hash = plan.version if plan is not None else self.manifest_hash
-        excluded_val_ids = list(self._excluded_by_window.get(manifest_hash, ())) if plan is not None else []
+        excluded_val_ids: list[str] = []
+        if plan is not None:
+            plan_excluded = tuple(getattr(plan, "excluded_validation_case_ids", ()))
+            if (
+                plan_excluded
+                and (plan.version, candidate.name, ("validation",), plan_excluded) in self._excluded_by_window
+            ):
+                excluded_val_ids = list(plan_excluded)
         if plan is not None and plan.reason:
             return {
                 "approved": False,
