@@ -492,7 +492,6 @@ class ReplayDraftStore:
     ) -> dict:
         """Approve a replay draft with explicit verified assertions and register it idempotently."""
         from weyra.skill_judge import (
-            MAX_DEV_CASES_PER_SKILL,
             _manifest_case_key,
             _manifest_cases,
             _task_fingerprint,
@@ -510,6 +509,8 @@ class ReplayDraftStore:
             status = (draft.get("review") or {}).get("status")
             if status not in {"pending", "approved"}:
                 raise ValueError("Only pending or previously approved drafts can be approved")
+            if draft.get("prepared_candidate") and role == "protected":
+                raise ValueError("A replay draft with a staged repair candidate must use role='affected'")
             case = json.loads(_json(draft["case"]))
             if reconstruction is not None:
                 prompt, files, writable = _reconstruction_inputs(reconstruction)
@@ -571,16 +572,20 @@ class ReplayDraftStore:
             case_key = _manifest_case_key(manifest)
             live_cases = _manifest_cases(manifest, require_scoped=True)
             reconstructed = case.get("replay_kind") == "reconstructed"
-            if reconstructed:
-                frozen_ids = (draft.get("prepared_candidate") or {}).get("ordered_case_ids")
-                for existing in live_cases:
-                    if (
-                        existing["split"] == "validation" and existing["skill_id"] == case["skill_id"]
-                        and existing.get("archived") is not True
-                        and (frozen_ids is None or existing["id"] in frozen_ids)
-                        and _task_fingerprint(existing, normalize_paths=True) == case["input_fingerprint"]
-                    ):
-                        raise ValueError(f"Reconstruction overlaps validation case {existing['id']}")
+            case_fp = _task_fingerprint(case, normalize_paths=True)
+            frozen_ids = (draft.get("prepared_candidate") or {}).get("ordered_case_ids")
+            for existing in live_cases:
+                if existing["skill_id"] != case["skill_id"] or existing.get("archived") is True:
+                    continue
+                if existing["split"] == "test" and _task_fingerprint(existing, normalize_paths=True) == case_fp:
+                    raise ValueError(f"Replay case overlaps test case {existing['id']}")
+                if (
+                    reconstructed
+                    and existing["split"] == "validation"
+                    and (frozen_ids is None or existing["id"] in frozen_ids)
+                    and _task_fingerprint(existing, normalize_paths=True) == case_fp
+                ):
+                    raise ValueError(f"Reconstruction overlaps validation case {existing['id']}")
             cases = manifest[case_key]
             registered = next((
                 existing for existing in cases
@@ -597,17 +602,6 @@ class ReplayDraftStore:
                 )
             ), None)
             if registered is None:
-                active_dev = sum(
-                    1 for existing in cases
-                    if existing.get("archived") is not True
-                    and existing.get("skill_id") == case["skill_id"]
-                    and existing.get("split") == "development"
-                )
-                if active_dev >= MAX_DEV_CASES_PER_SKILL:
-                    raise ValueError(
-                        f"Active development case limit exceeded for {case['skill_id']}: "
-                        f"{active_dev}/{MAX_DEV_CASES_PER_SKILL}; archive outdated cases first"
-                    )
                 cases.append(case)
                 _manifest_cases(manifest, require_scoped=True)
                 atomic(mpath, json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -630,6 +624,25 @@ class ReplayDraftStore:
             draft["case"] = case
             atomic(draft_path, json.dumps(draft, ensure_ascii=False, indent=2, sort_keys=True))
             return {"status": "duplicate" if registered is not None else "registered", "case": case, "draft": draft}
+
+
+def init_manifest(project: Path | str, manifest_path: Path | str) -> Path:
+    """Atomically initialize an empty scoped validation manifest inside the project."""
+    project_root = Path(project).resolve()
+    raw = Path(manifest_path)
+    target = raw if raw.is_absolute() else (project_root / raw)
+    reject_symlinks(target)
+    resolved = target.resolve()
+    if not resolved.is_relative_to(project_root):
+        raise ValueError("Validation manifest must be inside the project")
+    if resolved.exists():
+        raise ValueError(f"Validation manifest already exists: {resolved}")
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(resolved.parent / ".manifest.lock"):
+        if resolved.exists():
+            raise ValueError(f"Validation manifest already exists: {resolved}")
+        atomic(resolved, json.dumps({"scoped": True, "cases": []}, ensure_ascii=False, indent=2), exclusive=True)
+    return resolved
 
 
 def archive_manifest_case(manifest_path: Path | str, case_id: str) -> dict:
@@ -695,6 +708,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m weyra.skill_replay", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_init = sub.add_parser("init-manifest", help="Initialize an empty scoped validation manifest inside the project")
+    p_init.add_argument("--project", type=Path, default=Path.cwd())
+    p_init.add_argument("--manifest", type=Path, required=True)
+
     p_list = sub.add_parser("list", help="List replay drafts and active pending counts")
     p_list.add_argument("--project", type=Path, default=Path.cwd())
     p_list.add_argument("--skill")
@@ -737,6 +754,10 @@ def main(argv: list[str] | None = None) -> int:
     drafts = ReplayDraftStore(project / ".weyra" / "skill-evolution" / "replay-drafts")
 
     try:
+        if args.command == "init-manifest":
+            created_path = init_manifest(project, args.manifest)
+            print(json.dumps({"status": "created", "manifest": str(created_path)}, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "list":
             items = drafts.list(skill_id=args.skill, status=args.status)
             pending_total = len(drafts.list(status="pending"))

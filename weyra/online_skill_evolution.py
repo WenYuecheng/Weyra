@@ -115,6 +115,7 @@ class OnlineSkillEvolution:
                     )
                     if asyncio.iscoroutine(res):
                         await res
+                evolution_mode = (getattr(self.runtime, "skill_evolution", None) or {}).get("mode", "maintenance")
                 result = await self.evolution.maintain(
                     evidence,
                     propose,
@@ -126,11 +127,14 @@ class OnlineSkillEvolution:
                     validation_gate=self.evolution_validation_gate,
                     run_context=ctx,
                     session_feedback=True,
+                    mode=evolution_mode,
                 )
                 report = result.pop("validation_report", None)
                 if report is not None:
                     result["validation_summary"] = {
-                        key: report[key] for key in ("reason", "gate_action", "old", "candidate") if key in report
+                        key: report[key]
+                        for key in ("evolution_mode", "reason", "gate_action", "old", "candidate")
+                        if key in report
                     }
                 result.update(
                     elapsed_seconds=time.monotonic() - started,

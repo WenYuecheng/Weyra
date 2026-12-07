@@ -348,6 +348,7 @@ def load_config(project, overrides=None):
     evolution = dict(data.get("skill_evolution", {}))
     if set(evolution) - {
         "enabled",
+        "mode",
         "judge_route",
         "validation_manifest",
         "lr_scheduler",
@@ -358,6 +359,7 @@ def load_config(project, overrides=None):
     }:
         raise ValueError("Unknown skill_evolution field")
     evolution.setdefault("enabled", False)
+    evolution.setdefault("mode", "maintenance")
     evolution.setdefault("judge_route", "skill_judge")
     evolution.setdefault("lr_scheduler", "constant")
     evolution.setdefault("max_lr", 4)
@@ -366,6 +368,8 @@ def load_config(project, overrides=None):
     evolution.setdefault("gate_metric", "hard")
     if type(evolution["enabled"]) is not bool:
         raise ValueError("skill_evolution.enabled must be a boolean")
+    if evolution["mode"] not in {"maintenance", "optimization"}:
+        raise ValueError("skill_evolution.mode must be maintenance or optimization")
     if evolution["judge_route"] != "skill_judge":
         raise ValueError("skill_evolution requires the explicit skill_judge route")
     if evolution["lr_scheduler"] not in {"constant", "linear", "cosine", "autonomous"}:

@@ -48,7 +48,9 @@ from .runtime_state import BudgetExceeded
 from .skill_judge import (
     EXECUTOR_VERSION,
     SCORING_VERSION,
+    EvolutionMode,
     SkillValidationGate,
+    _VALID_MODES,
     _task_fingerprint,
     verify_validation_report,
 )
@@ -68,6 +70,10 @@ from .skills import SkillResolution, SkillSnapshot, extract_focus_items, is_skil
 
 MAX_REJECTED_EDITS = 20
 _VALID_OPS = frozenset({"append", "insert_after", "replace", "delete"})
+
+
+class _DeferredPublicationError(ValueError):
+    """Raised when a live window/regression drift requires deferring rather than conflict."""
 
 
 def _snapshot_text(raw: bytes) -> str:
@@ -548,6 +554,7 @@ class EvolutionStore:
                     "insufficient_attributed_evidence",
                     "invalid_protection_baseline",
                     "invalid_execution_baseline",
+                    "invalid_required_repair_role",
                     "judge_compliance_inconsistent",
                     "judge_preference_inconsistent",
                     "judge_response_invalid",
@@ -558,6 +565,7 @@ class EvolutionStore:
                     "pending_draft_limit_exceeded",
                     "approved_case_drifted",
                     "validation_window_drifted",
+                    "regression_window_drifted",
                     "scoring_config_drifted",
                     "baseline_drifted",
                 } else "validation_result"
@@ -795,8 +803,13 @@ class EvolutionStore:
     async def validate_annotation(self, target, coverage, gate, *, context=None, plan=None, development_plan=None):
         """Evaluate an explicit offline annotation under the same publication gate."""
         event_id = uuid.uuid4().hex
-        decision = {"event_id": event_id, "attempt_id": event_id, "target": target.identity(),
-                    "skill_path": str(target.path)}
+        decision = {
+            "event_id": event_id,
+            "attempt_id": event_id,
+            "target": target.identity(),
+            "skill_path": str(target.path),
+            "evolution_mode": "optimization",
+        }
         reason = "skilldiff_focus_annotation"
         try:
             if not isinstance(gate, SkillValidationGate) or not gate.is_scoped:
@@ -815,7 +828,9 @@ class EvolutionStore:
                     raise ValueError("Development window requires a matching validation window")
                 window = gate.freeze_manifest()
                 frozen_plan = gate.resolve_plan(target.name, window=window)
-                development = gate.resolve_plan(target.name, splits=("development",), window=window)
+                development = gate.resolve_plan(
+                    target.name, splits=("development",), window=window, allow_empty=True
+                )
                 development_plan = development if development.cases else None
             else:
                 gate.verify_window_origin(
@@ -857,6 +872,8 @@ class EvolutionStore:
             raise
         except BudgetExceeded:
             status, reason = "deferred", "Annotation validation budget exhausted"
+        except _DeferredPublicationError as error:
+            status, reason = "deferred", str(error)
         except (ValueError, KeyError, OSError, RuntimeError) as error:
             status, reason = "conflict", str(error)
         outcome = {**decision, "status": status, "reason": reason}
@@ -947,6 +964,7 @@ class EvolutionStore:
         self, baseline, candidate, event_id, reason, validation, *,
         decision=None, report=None, plan=None, development_plan=None,
         required_repair_case_ids: Sequence[str] = (), gate=None,
+        mode: EvolutionMode = "optimization",
     ):
         """Commit the already prepared and, for automated edits, evaluated bytes."""
         name, path = candidate.name, candidate.path
@@ -990,9 +1008,11 @@ class EvolutionStore:
                     report, baseline, candidate, decision,
                     plan=plan, development_plan=development_plan,
                     required_repair_case_ids=required_repair_case_ids, gate=gate,
+                    mode=mode,
                 )
                 self._reverify_live_replay_approval(
                     name, decision, gate, plan, development_plan, required_repair_case_ids,
+                    mode=mode,
                 )
                 if (report.get("event_id") != event_id
                         or report.get("proposal_hash") != decision.get("proposal_hash")
@@ -1133,6 +1153,7 @@ class EvolutionStore:
         self, window, model_call, permission_mode: str = "default", authorized: bool = False,
         event_id=None, evidence=None, target_snapshot=None, validation_gate=None,
         resolution=None, run_context=None, *, session_feedback: bool = False,
+        mode: EvolutionMode | None = None,
     ):
         """Freeze a maintenance decision, evaluate or stage the candidate, and audit its outcome."""
         event_id = event_id or uuid.uuid4().hex
@@ -1154,6 +1175,8 @@ class EvolutionStore:
 
         if permission_mode not in ("acceptEdits", "bypassPermissions") and not authorized:
             return finish("rejected", "Permission required")
+        if mode is not None and mode not in _VALID_MODES:
+            return finish("rejected", f"Unknown evolution mode: {mode!r}")
         if validation_gate is not None and (
             not isinstance(validation_gate, SkillValidationGate) or not validation_gate.is_scoped
         ):
@@ -1241,6 +1264,12 @@ class EvolutionStore:
                 or frozen_evidence.get("feedback_source") == "session_followup"
                 or ("replay" in frozen_evidence and frozen_evidence.get("feedback"))
             )
+            effective_mode: EvolutionMode = (
+                mode if mode is not None else ("maintenance" if requires_replay_approval else "optimization")
+            )
+            if effective_mode == "maintenance":
+                requires_replay_approval = True
+            decision["evolution_mode"] = effective_mode
             exclude_turn_id = frozen_evidence.get("turn_id")
             if not exclude_turn_id and isinstance(frozen_evidence.get("replay"), dict):
                 exclude_turn_id = frozen_evidence["replay"].get("turn_id")
@@ -1254,8 +1283,12 @@ class EvolutionStore:
                         if t is not None
                     }
                 exclude_fp = _task_fingerprint({"prompt": frozen_evidence["user"], "files": replay_files})
+            decision["exclude_turn_id"] = exclude_turn_id
+            decision["exclude_task_fingerprint"] = exclude_fp
             if scoped_gate:
                 manifest_window = validation_gate.freeze_manifest()
+                if manifest_window.reason:
+                    return finish("deferred", manifest_window.reason)
                 if target is not None:
                     frozen_plan = validation_gate.resolve_plan(
                         target.name,
@@ -1263,20 +1296,22 @@ class EvolutionStore:
                         window=manifest_window,
                         exclude_turn_id=exclude_turn_id,
                         exclude_task_fingerprint=exclude_fp,
+                        allow_empty=(effective_mode == "maintenance"),
+                        require_affected=(effective_mode == "optimization"),
                     )
                     if frozen_plan.reason:
                         return finish("deferred", frozen_plan.reason)
                     dev_candidate = validation_gate.resolve_plan(
-                        target.name, splits=("development",), window=manifest_window,
+                        target.name, splits=("development",), window=manifest_window, allow_empty=True,
                     )
+                    if dev_candidate.reason:
+                        return finish("deferred", dev_candidate.reason)
                     if dev_candidate.cases:
-                        if dev_candidate.reason:
-                            return finish("deferred", dev_candidate.reason)
                         if self._has_unfinalized_approval(dev_candidate):
                             return finish("deferred", "approval_not_finalized")
                         development_plan = dev_candidate
                     self._bind_plan_metadata(decision, frozen_plan, validation_gate, development_plan)
-                else:
+                elif effective_mode == "optimization":
                     source_plan = validation_gate.resolve_plan(
                         None,
                         splits=("validation",),
@@ -1319,18 +1354,29 @@ class EvolutionStore:
             elif action == "create":
                 if target is not None or resolved.candidates or proposed_name in catalog:
                     return finish("rejected", "Create requires a new skill")
-                if scoped_gate and source_plan is not None:
-                    frozen_plan = validation_gate.resolve_plan(
-                        proposed_name, splits=("validation",), window=source_plan
-                    )
+                if scoped_gate:
+                    if source_plan is not None:
+                        frozen_plan = validation_gate.resolve_plan(
+                            proposed_name, splits=("validation",), window=source_plan
+                        )
+                    else:
+                        frozen_plan = validation_gate.resolve_plan(
+                            proposed_name,
+                            splits=("validation",),
+                            window=manifest_window,
+                            exclude_turn_id=exclude_turn_id,
+                            exclude_task_fingerprint=exclude_fp,
+                            allow_empty=True,
+                            require_affected=False,
+                        )
                     if frozen_plan.reason:
                         return finish("deferred", frozen_plan.reason)
                     development = validation_gate.resolve_plan(
-                        proposed_name, splits=("development",), window=manifest_window,
+                        proposed_name, splits=("development",), window=manifest_window, allow_empty=True,
                     )
+                    if development.reason:
+                        return finish("deferred", development.reason)
                     if development.cases:
-                        if development.reason:
-                            return finish("deferred", development.reason)
                         if self._has_unfinalized_approval(development):
                             return finish("deferred", "approval_not_finalized")
                         development_plan = development
@@ -1374,6 +1420,7 @@ class EvolutionStore:
                     prepared_meta = {
                         "event_id": event_id,
                         "attempt_id": attempt_id,
+                        "evolution_mode": effective_mode,
                         "action": action,
                         "name": name,
                         "reason": reason,
@@ -1439,6 +1486,7 @@ class EvolutionStore:
                 scores = await self._run_gate(
                     validation_gate, target, candidate, decision, run_context,
                     plan=frozen_plan, development_plan=development_plan,
+                    mode=effective_mode,
                 )
                 result_refs = {"validation_report": scores}
                 if not scores.get("approved"):
@@ -1457,7 +1505,7 @@ class EvolutionStore:
                 result = self._commit(
                     target, candidate, event_id, reason, "validated",
                     decision=decision, report=scores, plan=frozen_plan, development_plan=development_plan,
-                    gate=validation_gate,
+                    gate=validation_gate, mode=effective_mode,
                 )
                 if result.get("status") == "updated":
                     record_pub = getattr(validation_gate, "record_published", None)
@@ -1471,6 +1519,8 @@ class EvolutionStore:
             raise
         except BudgetExceeded:
             return finish("deferred", "Maintenance budget exhausted")
+        except _DeferredPublicationError as error:
+            return finish("deferred", str(error))
         except ValueError as error:
             return finish("conflict" if "validation_report_ref" in decision else "rejected", str(error))
         except Exception as error:
@@ -1542,10 +1592,13 @@ class EvolutionStore:
         event_id = str(prepared.get("event_id") or "")
         action = str(prepared.get("action") or "apply")
         reason = str(prepared.get("reason") or "")
+        raw_mode = prepared.get("evolution_mode", "optimization")
+        evolution_mode: EvolutionMode = raw_mode if raw_mode in _VALID_MODES else "optimization"
         decision = {
             "event_id": event_id,
             "attempt_id": attempt_id,
             "replay_draft_id": draft_id,
+            "evolution_mode": raw_mode,
             "proposal_ref": prepared.get("proposal_ref"),
             "proposal_hash": prepared.get("proposal_hash"),
         }
@@ -1561,6 +1614,8 @@ class EvolutionStore:
             return result
 
         try:
+            if raw_mode not in _VALID_MODES:
+                return finish("conflict", f"Invalid prepared evolution mode: {raw_mode!r}")
             if not event_id:
                 return finish("deferred", "missing_prepared_event")
             # Idempotency: reuse already published result for the same event_id with 0 validation calls.
@@ -1646,6 +1701,8 @@ class EvolutionStore:
                 or staging_event.get("candidate_hash") != prepared.get("candidate_bytes_hash")
             ):
                 return finish("conflict", "Prepared candidate metadata conflicts with recorded staging event")
+            if staging_event.get("evolution_mode", "optimization") != evolution_mode:
+                return finish("conflict", "Prepared candidate mode conflicts with recorded staging event")
             if (
                 proposal.get("name") != name
                 or proposal.get("action", "apply") != action
@@ -1672,12 +1729,16 @@ class EvolutionStore:
             exclude_fp = prepared.get("exclude_task_fingerprint")
             if "exclude_task_fingerprint" not in prepared and isinstance(draft.get("case"), dict):
                 exclude_fp = _task_fingerprint(draft["case"])
+            decision["exclude_turn_id"] = exclude_turn_id
+            decision["exclude_task_fingerprint"] = exclude_fp
             frozen_plan = validation_gate.resolve_plan(
                 name,
                 splits=("validation",),
                 window=manifest_window,
                 exclude_turn_id=exclude_turn_id,
                 exclude_task_fingerprint=exclude_fp,
+                allow_empty=(evolution_mode == "maintenance"),
+                require_affected=(evolution_mode == "optimization"),
             )
             if frozen_plan.reason:
                 return finish("deferred", frozen_plan.reason)
@@ -1685,7 +1746,7 @@ class EvolutionStore:
                 return finish("deferred", "validation_window_drifted")
 
             development_plan = validation_gate.resolve_plan(
-                name, splits=("development",), window=manifest_window
+                name, splits=("development",), window=manifest_window, allow_empty=False,
             )
             if development_plan.reason:
                 return finish("deferred", development_plan.reason)
@@ -1695,6 +1756,8 @@ class EvolutionStore:
             )
             if live_approved_case is None or _replay_hash(live_approved_case) != review.get("approved_case_hash"):
                 return finish("deferred", "approved_case_drifted")
+            if live_approved_case.get("role") == "protected":
+                return finish("deferred", "invalid_required_repair_role")
             if self._has_unfinalized_approval(development_plan):
                 return finish("deferred", "approval_not_finalized")
 
@@ -1766,6 +1829,7 @@ class EvolutionStore:
                     plan=frozen_plan,
                     development_plan=development_plan,
                     required_repair_case_ids=(approved_case_id,),
+                    mode=evolution_mode,
                 )
                 result_refs = {"validation_report": scores}
                 if not scores.get("approved"):
@@ -1789,6 +1853,7 @@ class EvolutionStore:
                     development_plan=development_plan,
                     required_repair_case_ids=(approved_case_id,),
                     gate=validation_gate,
+                    mode=evolution_mode,
                 )
                 if result.get("status") == "updated":
                     validation_gate.record_published(candidate, scores)
@@ -1800,6 +1865,8 @@ class EvolutionStore:
             raise
         except BudgetExceeded:
             return finish("deferred", "Maintenance budget exhausted")
+        except _DeferredPublicationError as error:
+            return finish("deferred", str(error))
         except ValueError as error:
             return finish("conflict" if "validation_report_ref" in decision else "rejected", str(error))
         except Exception as error:
@@ -1813,12 +1880,30 @@ class EvolutionStore:
         plan,
         development_plan,
         required_repair_case_ids: Sequence[str],
+        *,
+        mode: EvolutionMode = "optimization",
     ) -> None:
-        """Re-check input isolation and live replay approval under the publication lock."""
+        """Re-check input isolation, live replay approval, and full regression scope under the lock."""
         live_manifest = gate.freeze_manifest()
         if live_manifest.reason:
             raise ValueError(f"Validation manifest is invalid before publication: {live_manifest.reason}")
-        gate.verify_independent_inputs(plan, live_manifest)
+        gate.verify_independent_inputs(plan, live_manifest, skill_name=name)
+        live_val = gate.resolve_plan(
+            name,
+            splits=("validation",),
+            window=live_manifest,
+            exclude_turn_id=decision.get("exclude_turn_id"),
+            exclude_task_fingerprint=decision.get("exclude_task_fingerprint"),
+            allow_empty=(mode == "maintenance"),
+            require_affected=(mode == "optimization"),
+        )
+        if live_val.reason:
+            raise _DeferredPublicationError(f"validation_window_drifted: {live_val.reason}")
+        if live_val.version != plan.version or live_val.payload != plan.payload:
+            raise _DeferredPublicationError("validation_window_drifted")
+        live_dev = gate.resolve_plan(
+            name, splits=("development",), window=live_manifest, allow_empty=(mode == "optimization")
+        )
         draft_id = decision.get("replay_draft_id")
         if draft_id is not None or required_repair_case_ids:
             if not isinstance(draft_id, str) or not draft_id:
@@ -1839,7 +1924,6 @@ class EvolutionStore:
                 or live_review.get("approved_case_id") != expected_case_id
             ):
                 raise ValueError("Replay draft approval was revoked before publication")
-            live_dev = gate.resolve_plan(name, splits=("development",), window=live_manifest)
             if live_dev.reason or self._has_unfinalized_approval(live_dev):
                 raise ValueError("Approved replay window is invalid before publication")
             for case_id in (required_repair_case_ids or (expected_case_id,)):
@@ -1849,7 +1933,6 @@ class EvolutionStore:
         elif development_plan is not None and any(
             c.get("source") == "replay" for c in development_plan.cases
         ):
-            live_dev = gate.resolve_plan(name, splits=("development",), window=live_manifest)
             if live_dev.reason or self._has_unfinalized_approval(live_dev):
                 raise ValueError("Approved replay window is invalid before publication")
             live_by_id = {c.get("id"): c for c in live_dev.cases}
@@ -1860,6 +1943,30 @@ class EvolutionStore:
                 live_case = live_by_id.get(cid)
                 if live_case is None or _replay_hash(live_case) != _replay_hash(frozen_case):
                     raise ValueError("Approved replay case was archived or modified before publication")
+        # Full-regression anti-skip check scoped strictly to THIS skill:
+        # additions/archives/edits to this skill's development set during validation defer cleanly;
+        # changes to other skills never affect this skill's live_dev hash.
+        if mode == "maintenance":
+            if (
+                development_plan is None
+                or live_dev.reason
+                or live_dev.version != development_plan.version
+                or live_dev.payload != development_plan.payload
+            ):
+                raise _DeferredPublicationError("regression_window_drifted")
+        else:
+            expected_dev = live_dev if live_dev.cases else None
+            if expected_dev is None and development_plan is not None:
+                raise _DeferredPublicationError("regression_window_drifted")
+            if expected_dev is not None:
+                if expected_dev.reason or self._has_unfinalized_approval(expected_dev):
+                    raise ValueError("Approved replay window is invalid before publication")
+                if (
+                    development_plan is None
+                    or expected_dev.version != development_plan.version
+                    or expected_dev.payload != development_plan.payload
+                ):
+                    raise _DeferredPublicationError("regression_window_drifted")
     def _has_unfinalized_approval(self, development_plan) -> bool:
         """Require each development replay case to match its live approval receipt."""
         for case in development_plan.cases:
@@ -1915,10 +2022,23 @@ class EvolutionStore:
         development_plan=None,
         required_repair_case_ids: Sequence[str] = (),
         gate=None,
+        mode: EvolutionMode = "optimization",
     ):
+        if mode not in _VALID_MODES:
+            raise ValueError(f"Unknown evolution mode: {mode!r}")
         if plan is None or not isinstance(gate, SkillValidationGate) or not gate.is_scoped:
             raise ValueError("Validated publication requires a frozen skill-level validation window")
-        gate.verify_window_origin(candidate.name, plan, development_plan, require_live_match=False)
+        if decision.get("evolution_mode", "optimization") != mode:
+            raise ValueError("Validation decision evolution_mode does not match publication mode")
+        gate.verify_window_origin(
+            candidate.name,
+            plan,
+            development_plan,
+            require_live_match=False,
+            mode=mode,
+            exclude_turn_id=decision.get("exclude_turn_id"),
+            exclude_task_fingerprint=decision.get("exclude_task_fingerprint"),
+        )
         is_revoked = getattr(gate, "is_window_revoked", None)
         windows = (window for window in (plan, development_plan) if window is not None)
         if callable(is_revoked) and any(is_revoked(window.version) for window in windows):
@@ -1941,6 +2061,7 @@ class EvolutionStore:
             require_plan=True,
             metric=config.get("metric"),
             mixed_weight=config.get("mixed_weight"),
+            mode=mode,
         )
 
     async def _run_gate(
@@ -1954,6 +2075,7 @@ class EvolutionStore:
         plan=None,
         development_plan=None,
         required_repair_case_ids: Sequence[str] = (),
+        mode: EvolutionMode = "optimization",
     ):
         if not isinstance(gate, SkillValidationGate) or not gate.is_scoped or plan is None:
             raise ValueError("Validated publication requires a frozen skill-level validation window")
@@ -1968,6 +2090,8 @@ class EvolutionStore:
                 kwargs["development_plan"] = development_plan
             if required_repair_case_ids and ("required_repair_case_ids" in sig.parameters or has_varkw):
                 kwargs["required_repair_case_ids"] = tuple(required_repair_case_ids)
+            if "mode" in sig.parameters or has_varkw:
+                kwargs["mode"] = mode
             scores = await gate.evaluate(baseline, candidate, **kwargs)
             if not isinstance(scores, dict):
                 raise ValueError("Invalid validation report")
@@ -1975,10 +2099,10 @@ class EvolutionStore:
             raise
         except BudgetExceeded:
             scores = {"approved": False, "execution_failed": True, "deferred": True,
-                      "reason": "validation_budget_exhausted"}
+                      "evolution_mode": mode, "reason": "validation_budget_exhausted"}
         except Exception as error:
             scores = {"approved": False, "execution_failed": True, "deferred": True,
-                      "reason": "Validation execution failed: " + type(error).__name__}
+                      "evolution_mode": mode, "reason": "Validation execution failed: " + type(error).__name__}
         scores = {
             "baseline": baseline.identity(), "candidate_identity": candidate.identity(),
             "manifest_hash": plan.version,
@@ -2005,5 +2129,6 @@ class EvolutionStore:
                 development_plan=development_plan,
                 required_repair_case_ids=required_repair_case_ids,
                 gate=gate,
+                mode=mode,
             )
         return scores

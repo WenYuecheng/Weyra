@@ -34,6 +34,8 @@ from .frontmatter import reject_symlinks
 OFFLINE_POLICY = {"headroom_tokens": 1024, "max_tokens": 1024, "retain_tokens": 256}
 OLD_RULE = "所有写作先给结论。"
 NEW_RULE = "正式汇报先给结论；故事遵循叙事需要。"
+DIALOGUE_RULE = "故事与场景对白应以人物自然口语和行动推进，避免书面说教。"
+RISK_RULE = "正式汇报在结论之后应单列“风险与缓解”小节。"
 
 
 def scripted_runtime(responses, *, maintenance=None):
@@ -82,6 +84,16 @@ class _DemoWritingProvider(ScriptedProvider):
             )
             if "更正" in user_text:
                 reply = "已记录写作边界修订建议，等待维护者审批回放用例后验证发布。"
+            elif "对白" in user_text:
+                if DIALOGUE_RULE in skill_text:
+                    reply = "“今晚先灰度 5%，出了问题立刻回滚。”“行，我盯监控。”"
+                else:
+                    reply = "本段对白主旨：两位工程师就上线方案进行了讨论。"
+            elif "风险" in user_text and "汇报" in user_text:
+                if RISK_RULE in skill_text:
+                    reply = "结论：项目可交付。\n风险与缓解：依赖接口限流，已配置降级缓存。"
+                else:
+                    reply = "结论：项目可交付。依据如下。"
             elif "汇报" in user_text:
                 reply = "结论：项目可交付。依据如下。"
             elif NEW_RULE in skill_text:
@@ -114,16 +126,33 @@ def _offline_runtime(scenario):
                 _response("已结合 README.md 和子任务结果完成入口分析。"),
             ]
         )
-    patch = {
-        "action": "apply",
-        "name": "report-writing",
-        "reasoning": "用户指出叙事例外",
-        "edits": [{"op": "replace", "target": OLD_RULE, "content": NEW_RULE}],
-        "when_to_use": "正式汇报；不适用于故事创作",
-    }
+    patches = [
+        {
+            "action": "apply",
+            "name": "report-writing",
+            "reasoning": "用户指出叙事例外",
+            "edits": [{"op": "replace", "target": OLD_RULE, "content": NEW_RULE}],
+            "when_to_use": "正式汇报；不适用于故事创作",
+        },
+        {
+            "action": "apply",
+            "name": "report-writing",
+            "reasoning": "用户要求人物对白贴近自然口语与行动",
+            "edits": [{"op": "append", "content": DIALOGUE_RULE}],
+        },
+        {
+            "action": "apply",
+            "name": "report-writing",
+            "reasoning": "用户要求正式汇报补充风险与缓解小节",
+            "edits": [{"op": "append", "content": RISK_RULE}],
+        },
+    ]
     registry = ProviderRegistry()
     registry.register("offline", _DemoWritingProvider())
-    registry.register("maintenance", ScriptedProvider([_response(json.dumps(patch, ensure_ascii=False))]))
+    registry.register(
+        "maintenance",
+        ScriptedProvider([_response(json.dumps(patch, ensure_ascii=False)) for patch in patches]),
+    )
     routes = {
         "main": ModelInfo("offline", "scripted", 200000, 1024),
         "evolution": ModelInfo("maintenance", "scripted", 200000, 1024),
@@ -147,6 +176,10 @@ class _DemoJudge(ScriptedProvider):
         for cid in criteria:
             if cid == "starts_with_conclusion":
                 ok = final_text.startswith("结论：")
+            elif cid == "includes_risk_section":
+                ok = "风险与缓解：" in final_text
+            elif cid == "natural_dialogue":
+                ok = "“" in final_text and "”" in final_text and not final_text.startswith("本段对白主旨：")
             else:
                 ok = bool(final_text.strip()) and not final_text.startswith("结论：")
             results.append({
@@ -336,42 +369,100 @@ async def run_demo(
             if offline and manifest_path is not None:
                 original = agent.skills.load("report-writing")
                 skill_name = original.name
-                # Turn 1 (clean replayable turn): invoke /report-writing on a story prompt.
-                await agent.run_once("/report-writing 写一个陌生旅人在雨夜抵达渡口的故事开头。")
-                # Turn 2 (user correction): background stages candidate & pending replay draft (0 validation calls).
-                await agent.run_once(
-                    f"更正 {skill_name} 中的长期写作偏好：结论先行今后仅适用于正式汇报；故事创作按叙事需要展开，"
-                    "不套用结论先行。以后持续遵守这一适用边界。"
-                )
-                if agent._background:
-                    await asyncio.gather(*list(agent._background))
-                pending_drafts = agent.evolution.drafts.list(skill_id=skill_name, status="pending")
-                draft_id = pending_drafts[0]["id"] if pending_drafts else None
-                resume_result = {}
-                if draft_id is not None:
-                    agent.evolution.drafts.approve(
-                        draft_id,
-                        manifest_path,
-                        split="development",
-                        role="affected",
-                        rubric="故事开头直接进入场景与冲突，不使用正式汇报的结论前言。",
-                        criteria=["direct_story_opening", "no_report_preamble"],
+                round_specs = [
+                    (
+                        f"/{skill_name} 写一个陌生旅人在雨夜抵达渡口的故事开头。",
+                        f"更正 {skill_name} 中的长期写作偏好：结论先行今后仅适用于正式汇报；故事创作按叙事需要展开，"
+                        "不套用结论先行。以后持续遵守这一适用边界。",
+                        "故事开头直接进入场景与冲突，不使用正式汇报的结论前言。",
+                        ["direct_story_opening", "no_report_preamble"],
+                    ),
+                    (
+                        f"/{skill_name} 写一段两位工程师争论上线方案的人物对白。",
+                        f"更正 {skill_name}：人物对白要贴近真实口语和行动，不要写成书面总结。以后持续遵守。",
+                        "人物对白使用直接引语与自然口语，不写成书面总结。",
+                        ["natural_dialogue"],
+                    ),
+                    (
+                        f"/{skill_name} 撰写一份正式发布评审汇报，说明主要交付风险。",
+                        f"更正 {skill_name}：正式汇报在结论后补齐“风险与缓解”小节。以后持续遵守。",
+                        "正式汇报先给结论，并在结论后单列风险与缓解小节。",
+                        ["starts_with_conclusion", "includes_risk_section"],
+                    ),
+                ]
+                rounds_report = []
+                evolution_events = []
+                last_draft_id = None
+                last_resume = {}
+                for round_idx, (task_prompt, feedback_prompt, rubric, criteria) in enumerate(round_specs, 1):
+                    round_agent = agent if round_idx == 1 else Agent(
+                        fixture,
+                        runtime,
+                        budget=budget,
+                        permission_mode="acceptEdits",
+                        enable_memory=False,
+                        enable_evolution=True,
+                        evolution_validation_gate=demo_gate,
+                        owns_runtime=False,
                     )
-                    resume_result = await agent.evolution.resume_draft(
-                        draft_id, demo_gate, permission_mode="acceptEdits"
-                    )
+                    try:
+                        r_calls_before = round_agent.budget.calls
+                        r_tokens_before = round_agent.budget.total_tokens
+                        await round_agent.run_once(task_prompt)
+                        await round_agent.run_once(feedback_prompt)
+                        if round_agent._background:
+                            await asyncio.gather(*list(round_agent._background))
+                        pending_drafts = round_agent.evolution.drafts.list(
+                            skill_id=skill_name, status="pending"
+                        )
+                        draft_id = pending_drafts[-1]["id"] if pending_drafts else None
+                        resume_result = {}
+                        if draft_id is not None:
+                            round_agent.evolution.drafts.approve(
+                                draft_id,
+                                manifest_path,
+                                split="development",
+                                role="affected",
+                                rubric=rubric,
+                                criteria=criteria,
+                            )
+                            resume_result = await round_agent.evolution.resume_draft(
+                                draft_id, demo_gate, permission_mode="acceptEdits"
+                            )
+                        v_report = resume_result.get("validation_report") or {}
+                        rounds_report.append({
+                            "round": round_idx,
+                            "replay_draft_id": draft_id,
+                            "resume_status": resume_result.get("status"),
+                            "evolution_mode": resume_result.get("evolution_mode"),
+                            "version": round_agent.skills.load(skill_name).version,
+                            "development_cases": len(v_report.get("development_per_case", ())),
+                            "validation_cases": len(v_report.get("per_case", ())),
+                            "cache": v_report.get("cache", {}),
+                            "model_calls": round_agent.budget.calls - r_calls_before,
+                            "accounted_tokens": round_agent.budget.total_tokens - r_tokens_before,
+                        })
+                        evolution_events.extend(
+                            r["data"]
+                            for r in round_agent.session.records
+                            if r["kind"] == "evolution_result"
+                        )
+                        last_draft_id = draft_id
+                        last_resume = resume_result
+                    finally:
+                        if round_agent is not agent:
+                            await round_agent.close(close_runtime=False)
                 updated = agent.skills.load(skill_name)
                 restored = await agent.rollback_skill(skill_name, original.version)
                 report = {
                     "skill_name": skill_name,
-                    "replay_draft_id": draft_id,
-                    "resume_status": resume_result.get("status"),
+                    "replay_draft_id": last_draft_id,
+                    "resume_status": last_resume.get("status"),
                     "updated_version": updated.version,
                     "updated_body": updated.body,
                     "rollback_version": restored.get("version"),
-                    "evolution_events": [
-                        r["data"] for r in agent.session.records if r["kind"] == "evolution_result"
-                    ],
+                    "rounds": rounds_report,
+                    "evolution_events": evolution_events,
                 }
             else:
                 await agent.run_once("以后所有写作都先给结论，这是我的长期写作偏好。")

@@ -23,11 +23,7 @@ from weyra.contracts import ModelInfo, ModelResponse, ToolCall, Usage
 from weyra.core.state import Budget
 from weyra.model_runtime import ModelRuntime, ProviderRegistry, ScriptedProvider
 from weyra.skill_evolution import EvolutionStore
-from weyra.skill_judge import (
-    MAX_DEV_CASES_PER_SKILL,
-    MAX_VAL_CASES_PER_SKILL,
-    SkillValidationGate,
-)
+from weyra.skill_judge import SkillValidationGate
 from weyra.skill_replay import (
     MAX_PENDING_DRAFTS_PER_SKILL,
     MAX_PENDING_DRAFTS_PROJECT,
@@ -251,10 +247,9 @@ def test_discard_skips_drafts_but_incomplete_capture_keeps_feedback(tmp_path, ca
 #    and protected cases never silently skipped on overflow
 # ---------------------------------------------------------------------------
 
-def test_issue3_window_overflow_defers_without_dropping_protected_cases(tmp_path):
+def test_issue3_large_validation_window_preserves_all_protected_cases(tmp_path):
     _write_skill(tmp_path, "writer", "Baseline.")
-    store = EvolutionStore(SkillStore(tmp_path, skill_dirs=[]))
-    # 4 affected + 1 protected = 5 active validation cases (> MAX_VAL_CASES_PER_SKILL=4)
+    # 4 affected + 1 protected = 5 active validation cases (no artificial 4-case cap)
     cases = [_scoped_case(f"a{i}", "writer", role="affected") for i in range(4)]
     cases.append(_scoped_case("p1", "writer", role="protected"))
     manifest = tmp_path / "cases.json"
@@ -262,31 +257,19 @@ def test_issue3_window_overflow_defers_without_dropping_protected_cases(tmp_path
     rt, _, _ = _offline_runtime()
     gate = SkillValidationGate(rt, Budget(), manifest)
 
-    async def fail_propose(_):
-        pytest.fail("Optimizer must not run when active validation window exceeds capacity")
-
     async def run():
         try:
             plan = gate.resolve_plan("writer")
-            assert plan.reason.startswith("validation_window_limit_exceeded")
+            assert plan.reason == ""
             # Protected case must NOT be silently dropped!
             assert any(c["id"] == "p1" and c["role"] == "protected" for c in plan.cases)
             assert len(plan.cases) == 5
 
-            res = await store.maintain(
-                {"skill_id": "writer"},
-                fail_propose,
-                permission_mode="acceptEdits",
-                validation_gate=gate,
-            )
-            assert res["status"] == "deferred"
-            assert res["reason"].startswith("validation_window_limit_exceeded")
-
-            # Archive one affected case -> drops to 4 active cases (3 affected + 1 protected) -> unblocked!
+            # Archiving one affected case reduces active set to 4 while keeping p1!
             archive_manifest_case(manifest, "a3")
             plan_after = gate.resolve_plan("writer")
             assert plan_after.reason == ""
-            assert len(plan_after.cases) == MAX_VAL_CASES_PER_SKILL
+            assert len(plan_after.cases) == 4
             assert any(c["id"] == "p1" for c in plan_after.cases)
         finally:
             await rt.close()
@@ -610,22 +593,13 @@ def test_p1_draft_dedup_capacity_and_cli_list_approve(tmp_path, capsys):
     assert created3 is True and saved3["id"] != saved1["id"]
     assert saved3["review"]["status"] == "pending"
 
-    # 3. Development case limit (MAX_DEV_CASES_PER_SKILL=2): adding a 3rd distinct dev case
-    #    must fail WITHOUT mutating manifest or draft!
+    # 3. No artificial 2-case development cap: 2nd & 3rd distinct dev cases register cleanly via API/CLI!
     d4 = build_replay_draft(tmp_path, _replay_evidence("turn-d", user="Second task"), skill_id="writer")
     store.drafts.save(d4)
     store.drafts.approve(d4["id"], manifest, split="development", expected_artifacts={"out.txt": "ok2"})
 
     d5 = build_replay_draft(tmp_path, _replay_evidence("turn-e", user="Third task"), skill_id="writer")
     store.drafts.save(d5)
-    manifest_before = manifest.read_text(encoding="utf-8")
-    with pytest.raises(ValueError, match="development.*limit"):
-        store.drafts.approve(d5["id"], manifest, split="development", expected_artifacts={"out.txt": "ok3"})
-    assert manifest.read_text(encoding="utf-8") == manifest_before
-    assert store.drafts.get(d5["id"])["review"]["status"] == "pending"
-
-    # 4. Archiving d4 from manifest makes room for d5; CLI approve works with 0 model calls!
-    archive_manifest_case(manifest, d4["id"])
     rc_list = replay_cli_main(["list", "--project", str(tmp_path), "--skill", "writer"])
     assert rc_list == 0
     listed = json.loads(capsys.readouterr().out)
@@ -643,6 +617,12 @@ def test_p1_draft_dedup_capacity_and_cli_list_approve(tmp_path, capsys):
     assert approved_out["status"] == "registered"
     assert store.drafts.get(d5["id"])["review"]["status"] == "approved"
 
+    # 4. Archiving d4 removes it from active development cases without breaking d5
+    archive_manifest_case(manifest, d4["id"])
+    mdata = json.loads(manifest.read_text(encoding="utf-8"))
+    active_devs = [c["id"] for c in mdata["cases"] if c["split"] == "development" and not c.get("archived")]
+    assert d4["id"] not in active_devs and d5["id"] in active_devs
+
     # 5. Per-skill pending draft cap (10) & rejected/archived drafts exit active count
     for idx in range(MAX_PENDING_DRAFTS_PER_SKILL - 1):  # saved3 is already 1 pending draft
         di = build_replay_draft(tmp_path, _replay_evidence(f"turn-cap-{idx}", user=f"Task {idx}"), skill_id="writer")
@@ -657,7 +637,6 @@ def test_p1_draft_dedup_capacity_and_cli_list_approve(tmp_path, capsys):
     _, created_ok, _ = store.drafts.save_or_reuse(overflow)
     assert created_ok is True
     assert MAX_PENDING_DRAFTS_PROJECT == 100
-    assert MAX_DEV_CASES_PER_SKILL == 2
 
 
 # ---------------------------------------------------------------------------
