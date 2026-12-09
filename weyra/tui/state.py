@@ -43,6 +43,11 @@ class UIState:
     is_compacting: bool = False
     is_cancelling: bool = False
     is_evolving: bool = False
+    skill_validation_running: bool = False
+    skill_validation_queued: bool = False
+    pending_skill_count: int = 0
+    pending_skill_drafts: list[dict[str, Any]] = field(default_factory=list)
+    skill_validations: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_approval: dict[str, Any] | None = None
     input_history: list[str] = field(default_factory=list)
     history_index: int = -1
@@ -71,7 +76,12 @@ class UIState:
         self.activity = snapshot.activity
         self.is_compacting = snapshot.activity == "compacting"
         self.is_cancelling = snapshot.activity == "cancelling"
-        self.is_evolving = snapshot.activity == "maintaining"
+        self.is_evolving = bool(getattr(snapshot, "is_evolving", False))
+        self.skill_validation_running = bool(getattr(snapshot, "skill_validation_running", False))
+        self.skill_validation_queued = bool(getattr(snapshot, "skill_validation_queued", False))
+        self.pending_skill_count = int(getattr(snapshot, "pending_skill_count", 0) or 0)
+        self.pending_skill_drafts = list(getattr(snapshot, "pending_skill_drafts", []) or [])
+        self.skill_validations = dict(getattr(snapshot, "skill_validations", {}) or {})
         self.routes = snapshot.routes
         if "main" in snapshot.routes:
             self.main_model = snapshot.routes["main"].get("model", "unknown")
@@ -106,6 +116,20 @@ class UIState:
                 self.session_id = data.get("session", {}).get("session_id", self.session_id)
                 self.permission_mode = data.get("permission_mode", self.permission_mode)
                 self.activity = data.get("activity", self.activity)
+                self.is_compacting = self.activity == "compacting"
+                self.is_cancelling = self.activity == "cancelling"
+                if "is_evolving" in data:
+                    self.is_evolving = bool(data.get("is_evolving"))
+                if "skill_validation_running" in data:
+                    self.skill_validation_running = bool(data.get("skill_validation_running"))
+                if "skill_validation_queued" in data:
+                    self.skill_validation_queued = bool(data.get("skill_validation_queued"))
+                if "pending_skill_count" in data:
+                    self.pending_skill_count = int(data.get("pending_skill_count") or 0)
+                if "pending_skill_drafts" in data and isinstance(data.get("pending_skill_drafts"), list):
+                    self.pending_skill_drafts = list(data["pending_skill_drafts"])
+                if "skill_validations" in data and isinstance(data.get("skill_validations"), dict):
+                    self.skill_validations = dict(data["skill_validations"])
                 routes = data.get("routes", {})
                 if "main" in routes:
                     self.main_model = routes["main"].get("model", self.main_model)
@@ -137,6 +161,26 @@ class UIState:
             self.is_evolving = True
         elif kind == "skill_evolution_end":
             self.is_evolving = False
+        elif kind == "skill_validation_queued":
+            self.skill_validation_queued = True
+            draft_id = str(data.get("draft_id") or "")
+            if draft_id:
+                self.skill_validations[draft_id] = {**data, "status": "queued"}
+        elif kind == "skill_validation_started":
+            self.skill_validation_running = True
+            draft_id = str(data.get("draft_id") or "")
+            if draft_id:
+                self.skill_validations[draft_id] = {**data, "status": "running"}
+        elif kind == "skill_validation_finished":
+            draft_id = str(data.get("draft_id") or "")
+            if draft_id:
+                self.skill_validations[draft_id] = {**data, "status": "finished"}
+            self.skill_validation_running = any(
+                item.get("status") == "running" for item in self.skill_validations.values()
+            )
+            self.skill_validation_queued = any(
+                item.get("status") == "queued" for item in self.skill_validations.values()
+            )
         elif kind == "approval_requested":
             self.pending_approval = data
             self.activity = "awaiting_approval"

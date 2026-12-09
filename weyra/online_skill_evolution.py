@@ -43,6 +43,9 @@ Actions:
 - Preserve the exact text and markers of every expert item listed in `focus_items`.
 - Treat decision history as evidence. Preserve successful approaches where applicable.
 - If new evidence addresses a past rejection, propose a revised edit scoped to the current target and explain what changed.
+- Optional `suggested_acceptance` field for `apply` or `create` (untrusted reviewer prefill suggestion only; never auto-approved):
+  - For open-ended tasks, prefer `{"kind":"criteria","criteria":["concise check 1","concise check 2"]}` (1 to 8 unique items) or `{"kind":"rubric","rubric":"concise acceptance requirement"}`.
+  - For deterministic file tasks, ONLY provide `{"kind":"expected_artifacts","expected_artifacts":{"file.txt":"exact content"}}` or `{"kind":"expected_semantic_artifacts","expected_semantic_artifacts":{"file.json":{"field":"value"}}}` when evidence explicitly establishes the exact answer. You do not see replay file preimages, so never fabricate exact answers; omit `suggested_acceptance` if uncertain.
 3. Discard when no durable reusable change is needed:
 {"action":"discard","reason":"No durable reusable change is supported."}
 """

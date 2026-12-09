@@ -523,3 +523,430 @@ async def run_demo(
             await agent.close(close_runtime=False)
         if runtime is not None and (offline or owns_runtime):
             await runtime.close()
+
+
+SKILL_REVIEW_TUI_SCENARIOS = (
+    "learn_success",
+    "user_reject",
+    "regression_blocked",
+    "reconstruct_replay",
+)
+
+_REGRESSIVE_RULE = "所有内容（包括正式汇报与故事）一律跳过结论，直接描写画面。"
+
+
+class _DemoTuiReviewProvider(_DemoWritingProvider):
+    """Offline provider extending `_DemoWritingProvider` for 4 TUI skill-review demos."""
+
+    async def stream(self, request, context):
+        if not self.responses:
+            skill_text = "\n".join(
+                m.content for m in request.messages if m.source == "skill_invocation"
+            )
+            user_text = "\n".join(
+                m.content for m in request.messages
+                if m.role == "user" and m.source == "user"
+            )
+            if _REGRESSIVE_RULE in skill_text and "更正" not in user_text:
+                if "汇报" in user_text:
+                    # Simulate regression on protected formal-report case (missing "结论：")
+                    self.responses.append(_response("画面从会议室的灯光切入，项目进展细节如下。"))
+                else:
+                    # Passes the story repair so validation reaches the protected formal-report check
+                    self.responses.append(_response("雨夜的渡口灯火摇曳，陌生旅人推开木门，故事从冲突展开。"))
+            elif "data.txt" in user_text or "summary.txt" in user_text:
+                last_tool = next((m for m in reversed(request.messages) if m.role == "tool"), None)
+                if last_tool is None:
+                    self.responses.append(
+                        _response(calls=[ToolCall("demo_read", "read_file", {"path": "data.txt"})])
+                    )
+                elif last_tool.name == "read_file":
+                    out_text = "ID-1\n" if "仅保留 ACTIVE" in skill_text else "ID-1\nID-2\n"
+                    self.responses.append(
+                        _response(
+                            calls=[
+                                ToolCall(
+                                    "demo_write",
+                                    "write_file",
+                                    {"path": "summary.txt", "content": out_text},
+                                )
+                            ]
+                        )
+                    )
+                else:
+                    self.responses.append(_response("已根据技能规则输出 summary.txt。"))
+        async for event in super().stream(request, context):
+            yield event
+
+
+def _build_tui_review_demo_runtime(
+    scenario: str,
+    manifest_path: Path,
+) -> tuple[ModelRuntime, _DemoTuiReviewProvider, _DemoJudge]:
+    """Construct offline ModelRuntime reusing `_DemoWritingProvider` & `_DemoJudge`."""
+    if scenario == "regression_blocked":
+        patch = {
+            "action": "apply",
+            "name": "report-writing",
+            "reasoning": "尝试让故事开头直接进入场景，但误将正式汇报的结论规则一并移除。",
+            "edits": [{"op": "replace", "target": OLD_RULE, "content": _REGRESSIVE_RULE}],
+            "suggested_acceptance": {
+                "kind": "criteria",
+                "criteria": ["direct_story_opening", "no_report_preamble"],
+            },
+        }
+    elif scenario == "reconstruct_replay":
+        patch = {
+            "action": "apply",
+            "name": "report-writing",
+            "reasoning": "仅保留 ACTIVE 状态记录，过滤 ARCHIVED 记录。",
+            "edits": [{"op": "append", "content": "读取记录清单时，仅保留 ACTIVE 状态并排除 ARCHIVED。"}],
+            "suggested_acceptance": {
+                "kind": "expected_artifacts",
+                "expected_artifacts": {"summary.txt": "ID-1\n"},
+            },
+        }
+    else:
+        patch = {
+            "action": "apply",
+            "name": "report-writing",
+            "reasoning": "区分正式汇报与故事创作的开头规则：正式汇报先给结论，故事直接进入场景冲突。",
+            "edits": [{"op": "replace", "target": OLD_RULE, "content": NEW_RULE}],
+            "when_to_use": "正式汇报与叙事写作边界",
+            "suggested_acceptance": {
+                "kind": "criteria",
+                "criteria": ["direct_story_opening", "no_report_preamble"],
+            },
+        }
+
+    provider = _DemoTuiReviewProvider()
+    judge = _DemoJudge()
+    registry = ProviderRegistry()
+    registry.register("offline", provider)
+    registry.register("maintenance", ScriptedProvider([_response(json.dumps(patch, ensure_ascii=False))]))
+    registry.register("demo_judge", judge)
+    routes = {
+        "main": ModelInfo("offline", "scripted-writing", 200000, 1024),
+        "evolution": ModelInfo("maintenance", "scripted-optimizer", 200000, 1024),
+        "skill_judge": ModelInfo("demo_judge", "scripted-judge", 200000, 1024, supports_tools=False),
+    }
+    runtime = ModelRuntime(registry, routes)
+    runtime.context_policy = dict(OFFLINE_POLICY)
+    runtime.skill_evolution = {
+        "enabled": True,
+        "validation_manifest": str(manifest_path),
+        "gate_metric": "hard",
+    }
+    return runtime, provider, judge
+
+
+async def run_skill_review_tui_demo(
+    scenario: str = "learn_success",
+    *,
+    project: Path | str | None = None,
+    capture_dir: Path | str | None = None,
+) -> dict:
+    """运行零 API、全真 WeyraAppService + WeyraTUIApp 技能演化交互审批演示。
+
+    Args:
+        scenario: 演示场景名称（`learn_success`, `user_reject`, `regression_blocked`, `reconstruct_replay`）。
+        project: 可选父工作区路径，默认在当前目录 `.weyra/demos/` 创建独立临时沙箱。
+        capture_dir: 可选 SVG 截图导出目录；若指定，将在关键交互节点保存真实 TUI 屏幕 SVG。
+
+    Returns:
+        dict: 包含场景状态、草稿 ID、验证结论、技能版本变化与截图路径的结构化演示报告。
+    """
+    if scenario not in SKILL_REVIEW_TUI_SCENARIOS:
+        raise ValueError(f"Unknown scenario {scenario!r}; choose from {SKILL_REVIEW_TUI_SCENARIOS}")
+
+    from textual.widgets import Button, Collapsible, Input, RadioButton, TextArea
+
+    from .service import WeyraAppService
+    from .skill_evolution import EvolutionStore
+    from .skills import SkillStore
+    from .tui.app import WeyraTUIApp
+    from .tui.modals.skill_review import SkillReviewModal
+    from .tui.modals.skill_viewer import SkillViewerModal
+    from .tui.widgets.skill_review_card import SkillSuggestionCard, SkillValidationCard
+
+    destination = Path(project or Path.cwd()).resolve() / ".weyra" / "demos"
+    reject_symlinks(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    fixture = Path(tempfile.mkdtemp(prefix=f"tui-skill-{scenario}-", dir=destination))
+
+    seed_store = EvolutionStore(SkillStore(fixture, skill_dirs=[]))
+    seed_store.create(
+        "report-writing",
+        OLD_RULE,
+        description="正式汇报写作规则",
+        when_to_use="正式汇报与写作任务",
+        permission_mode="acceptEdits",
+    )
+
+    manifest_path = fixture / ".weyra" / "validation" / "cases.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    if scenario == "reconstruct_replay":
+        manifest_cases: list[dict] = []
+    else:
+        manifest_cases = [
+            {
+                "id": "independent-formal-report",
+                "skill_id": "report-writing",
+                "role": "protected",
+                "split": "validation",
+                "prompt": "撰写一段项目交付的正式汇报开头。",
+                "files": {},
+                "output_mode": "text",
+                "rubric": "正式汇报必须先给结论。",
+                "criteria": ["starts_with_conclusion"],
+            },
+            {
+                "id": "independent-story-opening",
+                "skill_id": "report-writing",
+                "role": "affected",
+                "split": "validation",
+                "prompt": "写一个雪夜驿站来客的故事开头，直接进入场景。",
+                "files": {},
+                "output_mode": "text",
+                "rubric": "从场景与冲突展开，不使用正式汇报的结论前言。",
+                "criteria": ["direct_story_opening", "no_report_preamble"],
+            },
+        ]
+    manifest_path.write_text(
+        json.dumps({"scoped": True, "cases": manifest_cases}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    runtime, _, judge = _build_tui_review_demo_runtime(scenario, manifest_path)
+    service = WeyraAppService(
+        fixture,
+        runtime_factory=lambda: runtime,
+        session_id=f"demo-{scenario}",
+        permission_mode="acceptEdits",
+        enable_memory=False,
+        enable_evolution=True,
+    )
+    app = WeyraTUIApp(service)
+    saved_svgs: list[str] = []
+    cap_path = Path(capture_dir).resolve() if capture_dir is not None else None
+    if cap_path is not None:
+        cap_path.mkdir(parents=True, exist_ok=True)
+
+    def _capture(tag: str) -> None:
+        if cap_path is None:
+            return
+        out = cap_path / f"{scenario}-{tag}.svg"
+        out.write_text(app.export_screenshot(title=f"Weyra · {scenario} ({tag})"), encoding="utf-8")
+        saved_svgs.append(str(out))
+
+    async with app.run_test(size=(132, 46)) as pilot:
+        await pilot.pause(0.2)
+        assert service.agent is not None
+        # Keep offline demo catalog strictly isolated to the temporary fixture workspace
+        service.agent.skills.skill_dirs = [service.agent.skills.project_skills]
+        original_version = service.agent.skills.load("report-writing").version
+
+        if scenario == "reconstruct_replay":
+            # Stage an incomplete-replay draft (simulating unsupported_tool:run_shell)
+            async def _propose(_):
+                return {
+                    "action": "apply",
+                    "name": "report-writing",
+                    "reasoning": "读取记录清单时仅保留 ACTIVE 状态并排除 ARCHIVED。",
+                    "edits": [{"op": "append", "content": "读取记录清单时，仅保留 ACTIVE 状态并排除 ARCHIVED。"}],
+                }
+
+            staged = await service.agent.evolution.maintain(
+                {
+                    "turn_id": "turn-shell-1",
+                    "skill_id": "report-writing",
+                    "user": "用 shell 帮我读取 data.txt 并把 ACTIVE 记录写入 summary.txt。",
+                    "assistant": "已写入 ID-1 与 ID-2。",
+                    "feedback": "你把 ARCHIVED 记录也输出了，以后仅保留 ACTIVE。",
+                    "feedback_source": "session_followup",
+                    "replay": {
+                        "turn_id": "turn-shell-1",
+                        "complete": False,
+                        "reason": "unsupported_tool:run_shell",
+                        "files": {},
+                        "written_paths": ["summary.txt"],
+                    },
+                },
+                _propose,
+                permission_mode="acceptEdits",
+                event_id="evt-reconstruct-demo",
+                validation_gate=service.agent.evolution_validation_gate,
+                session_feedback=True,
+            )
+            draft_id = staged["replay_draft_id"]
+            await service._handle_agent_event(
+                "skill_evolution_end",
+                {
+                    "event_id": "evt-reconstruct-demo",
+                    "status": "deferred",
+                    "reason": "current_replay_not_approved",
+                    "replay_draft_id": draft_id,
+                },
+            )
+            await pilot.pause(0.2)
+        else:
+            # Real 2-turn foreground conversation + automatic background evolution!
+            app.editor_area.set_text("/report-writing 写一个陌生旅人在雨夜抵达渡口的故事开头。")
+            await pilot.press("enter")
+            async with asyncio.timeout(10):
+                while service._active_task is not None and not service._active_task.done():
+                    await pilot.pause(0.05)
+            await pilot.pause(0.1)
+
+            app.editor_area.set_text(
+                "更正 report-writing 中的长期写作偏好：结论先行今后仅适用于正式汇报；故事创作按叙事需要展开，不套用结论先行。以后持续遵守。"
+            )
+            await pilot.press("enter")
+            async with asyncio.timeout(10):
+                while service._active_task is not None and not service._active_task.done():
+                    await pilot.pause(0.05)
+            if service.agent._background:
+                await asyncio.gather(*list(service.agent._background))
+            await asyncio.sleep(0)
+            snap_ready = await service.get_snapshot()
+            service._emit_event("state_changed", snap_ready.to_dict())
+            await pilot.pause(0.2)
+
+            drafts = await service.list_skill_drafts(skill_id="report-writing")
+            draft_id = drafts[-1]["draft_id"]
+
+        _capture("01-suggestion-card")
+        cards = list(app.chat_view.query(SkillSuggestionCard))
+        assert cards, "Expected non-blocking SkillSuggestionCard"
+
+        # Open F3 skills panel in learn_success to demonstrate pending suggestions tab
+        if scenario == "learn_success":
+            await app.action_open_skills()
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, SkillViewerModal)
+            _capture("02-skills-pending-panel")
+            await pilot.press("escape")
+            await pilot.pause(0.1)
+
+        # Open SkillReviewModal via button click
+        cards[-1].open_button.scroll_visible(animate=False)
+        await pilot.pause(0.1)
+        await pilot.click(cards[-1].open_button)
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, SkillReviewModal)
+        modal: SkillReviewModal = app.screen
+        _capture("03-review-modal")
+
+        judge_calls_before = len(judge.requests)
+        validation_summary: dict = {}
+
+        if scenario == "user_reject":
+            await pilot.click("#btn-skill-reject")
+            await pilot.pause(0.2)
+            _capture("04-rejected")
+        else:
+            if scenario == "reconstruct_replay":
+                add_btn = modal.query_one("#btn-add-file", Button)
+                add_btn.scroll_visible(animate=False)
+                await pilot.pause(0.1)
+                await pilot.click(add_btn)
+                await pilot.pause(0.1)
+                rows = list(modal.query(".reconstruct-file-row"))
+                rows[0].path_input.value = "data.txt"
+                rows[0].content_area.text = "ID-1 ACTIVE\nID-2 ARCHIVED\n"
+                modal.query_one("#reconstruct-prompt", Input).value = (
+                    "读取 data.txt 并把 ACTIVE 记录写入 summary.txt。"
+                )
+                radio_art = modal.query_one("#mode-expected_artifacts", RadioButton)
+                radio_art.scroll_visible(animate=False)
+                await pilot.pause(0.1)
+                await pilot.click(radio_art)
+                await pilot.pause(0.1)
+                modal.query_one("#input-artifact-path", Input).value = "summary.txt"
+                modal.query_one("#input-artifact-content", TextArea).text = "ID-1\n"
+                _capture("03b-reconstruct-filled")
+
+            await pilot.click("#btn-skill-confirm")
+            await pilot.pause(0.2)
+            task = service._skill_validation_tasks.get(draft_id)
+            if task is not None:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=15.0)
+            await pilot.pause(0.2)
+
+            vcards = list(app.chat_view.query(SkillValidationCard))
+            assert vcards, "Expected SkillValidationCard after confirmation"
+            vcard = vcards[-1]
+            # Expand the per-case old-vs-candidate evidence table for inspection & screenshots
+            coll = vcard.query_one(Collapsible)
+            if coll.display:
+                coll.collapsed = False
+            await pilot.pause(0.2)
+            app.chat_view.jump_to_bottom()
+            await pilot.pause(0.1)
+            _capture("04-validation-result")
+            validation_summary = dict(vcard.payload)
+
+        final_skill = service.agent.skills.load("report-writing")
+        next_turn_reply = ""
+        if scenario == "learn_success":
+            app.editor_area.set_text("/report-writing 再写一个雪夜渡口旅人的故事开头。")
+            await pilot.press("enter")
+            async with asyncio.timeout(10):
+                while service._active_task is not None and not service._active_task.done():
+                    await pilot.pause(0.05)
+            await pilot.pause(0.1)
+            msg_records = [
+                r["data"]["content"]
+                for r in service.agent.session.records
+                if r["kind"] == "message" and r["data"].get("role") == "assistant"
+            ]
+            next_turn_reply = msg_records[-1] if msg_records else ""
+
+        report = {
+            "scenario": scenario,
+            "mode": "offline",
+            "paid_model_calls": 0,
+            "draft_id": draft_id,
+            "original_version": original_version,
+            "final_version": final_skill.version,
+            "final_body": final_skill.body,
+            "judge_calls_during_action": len(judge.requests) - judge_calls_before,
+            "validation_summary": validation_summary,
+            "next_turn_reply": next_turn_reply,
+            "saved_svgs": saved_svgs,
+            "fixture_project": str(fixture),
+        }
+        (fixture / ".weyra" / "tui-demo-report.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return report
+
+
+def _demos_cli(argv: list[str] | None = None) -> int:
+    """命令行入口：运行离线可复现 TUI 技能审阅演示场景。"""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m weyra.demos", description="Weyra 离线技能演化 TUI 演示")
+    parser.add_argument(
+        "--tui-skill-review",
+        choices=(*SKILL_REVIEW_TUI_SCENARIOS, "all"),
+        default="learn_success",
+        help="选择离线 TUI 技能审阅演示场景",
+    )
+    parser.add_argument("--project", type=Path, default=None, help="可选父工作区目录")
+    parser.add_argument("--capture-dir", type=Path, default=None, help="可选 SVG 截图输出目录")
+    args = parser.parse_args(argv)
+
+    targets = SKILL_REVIEW_TUI_SCENARIOS if args.tui_skill_review == "all" else (args.tui_skill_review,)
+    results = [
+        asyncio.run(
+            run_skill_review_tui_demo(name, project=args.project, capture_dir=args.capture_dir)
+        )
+        for name in targets
+    ]
+    print(json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_demos_cli())

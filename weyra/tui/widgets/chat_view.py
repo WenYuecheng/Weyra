@@ -13,6 +13,7 @@ from textual.message import Message
 from textual.widgets import Static
 
 from weyra.tui.widgets.message import AssistantMessageWidget, SystemNoticeWidget, UserMessageWidget
+from weyra.tui.widgets.skill_review_card import SkillSuggestionCard, SkillValidationCard
 from weyra.tui.widgets.thinking_card import ThinkingCardWidget
 from weyra.tui.widgets.tool_card import ToolCardWidget
 
@@ -54,6 +55,8 @@ class ChatView(VerticalScroll):
         self._active_thinking: ThinkingCardWidget | None = None
         self._active_tools: dict[str, ToolCardWidget] = {}
         self.tool_cards: dict[str, ToolCardWidget] = {}
+        self.skill_suggestion_cards: dict[str, SkillSuggestionCard] = {}
+        self.skill_validation_cards: dict[str, SkillValidationCard] = {}
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         """监听 Y 轴滚动位置，自动计算是否锁定贴底并广播 PinChanged 事件。"""
@@ -92,6 +95,8 @@ class ChatView(VerticalScroll):
         self._active_thinking = None
         self._active_tools.clear()
         self.tool_cards.clear()
+        self.skill_suggestion_cards.clear()
+        self.skill_validation_cards.clear()
         await self.remove_children()
 
     def show_welcome(self, project_name: str) -> None:
@@ -355,6 +360,36 @@ class ChatView(VerticalScroll):
         widget = SystemNoticeWidget(title, message, kind=kind, no_color=self.no_color)
         self.mount(widget)
         self.check_auto_scroll()
+
+    def add_skill_suggestion(self, payload: dict[str, Any]) -> SkillSuggestionCard:
+        """向消息流中挂载非阻塞技能学习建议卡片（不抢占输入框焦点）。"""
+        draft_id = str(payload.get("draft_id") or "")
+        existing = self.skill_suggestion_cards.get(draft_id)
+        if existing is not None:
+            return existing
+        card = SkillSuggestionCard(payload, no_color=self.no_color)
+        if draft_id:
+            self.skill_suggestion_cards[draft_id] = card
+        self.mount(card)
+        self.check_auto_scroll()
+        return card
+
+    def update_skill_validation(
+        self,
+        draft_id: str,
+        stage: str,
+        payload: dict[str, Any],
+    ) -> SkillValidationCard:
+        """挂载或原地刷新指定草稿的技能验证卡片。"""
+        card = self.skill_validation_cards.get(draft_id)
+        if card is not None:
+            card.update_state(stage, payload)
+        else:
+            card = SkillValidationCard(draft_id, stage, payload, no_color=self.no_color)
+            self.skill_validation_cards[draft_id] = card
+            self.mount(card)
+        self.check_auto_scroll()
+        return card
 
     def load_history_cards(self, cards: list[dict[str, Any]]) -> None:
         """消费服务层导出的 DisplayCard 领域卡片序列重构历史视口 (Reconstruct Viewport from Display Cards)。

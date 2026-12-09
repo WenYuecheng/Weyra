@@ -42,7 +42,7 @@ import shlex
 import time
 import uuid
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -50,8 +50,19 @@ from .contracts import new_id
 from .events import AppEvent, EventBus, Subscription
 from .storage_version import SCHEMA_VERSION
 
-from .presentation import OutputPage, paginate_text, project_raw_session_records
+from .presentation import (
+    OutputPage,
+    format_skill_evolution_reason,
+    paginate_text,
+    project_raw_session_records,
+    strip_ansi,
+    summarize_skill_validation_result,
+)
 from .runtime_state import Budget
+
+_SKILL_MUTATION_MODES = frozenset({"acceptEdits", "bypassPermissions"})
+_RECOVERABLE_REJECT_REASONS = frozenset({"Permission required", "Permission denied"})
+_EXPIRED_OUTCOME_REASONS = frozenset({"baseline_drifted", "approved_case_drifted", "scoring_config_drifted"})
 
 
 @dataclass(frozen=True)
@@ -193,6 +204,12 @@ class StateSnapshot:
     background: dict[str, Any]
     last_outcome: str | None
     persistent_through_seq: int = 0
+    is_evolving: bool = False
+    skill_validation_running: bool = False
+    skill_validation_queued: bool = False
+    pending_skill_count: int = 0
+    pending_skill_drafts: list[dict[str, Any]] = field(default_factory=list)
+    skill_validations: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """将状态快照深拷贝序列化为只读字典表示。
@@ -217,6 +234,12 @@ class StateSnapshot:
             "pending_approvals": copy.deepcopy(self.pending_approvals),
             "background": copy.deepcopy(self.background),
             "last_outcome": self.last_outcome,
+            "is_evolving": self.is_evolving,
+            "skill_validation_running": self.skill_validation_running,
+            "skill_validation_queued": self.skill_validation_queued,
+            "pending_skill_count": self.pending_skill_count,
+            "pending_skill_drafts": copy.deepcopy(self.pending_skill_drafts),
+            "skill_validations": copy.deepcopy(self.skill_validations),
         }
 
 
@@ -241,6 +264,7 @@ class WeyraAppService:
         enable_memory: bool = True,
         memory_nudge_interval: int = 10,
         enable_evolution: bool | None = None,
+        evolution_validation_gate=None,
         budget_limit_tokens: int = 200000,
         budget_limit_calls: int = 50,
         budget_limit_cost_cny: str | None = None,
@@ -282,6 +306,7 @@ class WeyraAppService:
         self.enable_memory = enable_memory
         self.memory_nudge_interval = memory_nudge_interval
         self.enable_evolution = enable_evolution
+        self.evolution_validation_gate = evolution_validation_gate
         self.budget_limit_tokens = budget_limit_tokens
         self.budget_limit_calls = budget_limit_calls
         self.budget_limit_cost_cny = budget_limit_cost_cny
@@ -306,6 +331,13 @@ class WeyraAppService:
         self._is_generating = False
         self._stream_text = ""
         self._stream_thinking = ""
+        # 独立的技能演化与隔离验证协调态（与前台执行严格解耦，防止排队自我死锁与状态覆盖）
+        self._active_evolution_events: set[str] = set()
+        self._foreground_idle_event = asyncio.Event()
+        self._foreground_idle_event.set()
+        self._skill_validation_queue_lock = asyncio.Lock()
+        self._skill_validation_tasks: dict[str, asyncio.Task] = {}
+        self._skill_validation_states: dict[str, dict[str, Any]] = {}
 
     @property
     def session_id(self) -> str:
@@ -387,8 +419,38 @@ class WeyraAppService:
             enable_memory=self.enable_memory,
             memory_nudge_interval=self.memory_nudge_interval,
             enable_evolution=self.enable_evolution,
+            evolution_validation_gate=self.evolution_validation_gate,
             on_event=service_events,
         )
+
+    def _is_foreground_busy(self) -> bool:
+        """判断前台对话交互是否正处于执行中（不含技能演化与隔离验证任务）。"""
+        return bool(
+            (self._active_task and not self._active_task.done())
+            or self._is_generating
+            or self._active_tools
+            or self._is_compacting
+            or self._pending_approvals
+            or (
+                self.agent
+                and (getattr(self.agent, "_running", False) or getattr(self.agent, "_branching", False))
+            )
+        )
+
+    def _sync_foreground_idle_event(self) -> None:
+        """同步前台空闲事件标志，唤醒等待前台结束的排队验证任务。"""
+        if self._is_foreground_busy():
+            self._foreground_idle_event.clear()
+        else:
+            self._foreground_idle_event.set()
+
+    def _has_running_skill_validation(self) -> bool:
+        """当前是否存在真正在执行中的技能验证任务。"""
+        return any(item.get("status") == "running" for item in self._skill_validation_states.values())
+
+    def _has_queued_skill_validation(self) -> bool:
+        """当前是否存在排队等待前台空闲的技能验证任务。"""
+        return any(item.get("status") == "queued" for item in self._skill_validation_states.values())
 
     def _derive_activity(self) -> str:
         """根据严格的优先级规则推导当前服务的细粒度活动状态。
@@ -413,6 +475,8 @@ class WeyraAppService:
             return "executing_tools"
         if self._is_generating:
             return "generating"
+        if self._has_running_skill_validation():
+            return "maintaining"
         if self.agent and (
             getattr(self.agent, "_branching", False) or getattr(self.agent, "_background", None)
         ):
@@ -621,7 +685,17 @@ class WeyraAppService:
         background_dict = {
             "active_tasks": len(getattr(self.agent, "_background", [])) if self.agent else 0,
             "active_tools_count": len(self._active_tools),
+            "skill_validations_active": sum(
+                1 for item in self._skill_validation_states.values() if item.get("status") in {"queued", "running"}
+            ),
         }
+
+        draft_summaries = self._list_skill_draft_summaries(include_completed=False)
+        actionable_count = sum(
+            1
+            for item in draft_summaries
+            if item.get("stage") in {"pending", "approved_resumable", "deferred_recoverable"}
+        )
 
         return StateSnapshot(
             schema_version=1,
@@ -640,6 +714,12 @@ class WeyraAppService:
             background=background_dict,
             last_outcome=self._last_outcome,
             persistent_through_seq=watermark,
+            is_evolving=bool(self._active_evolution_events),
+            skill_validation_running=self._has_running_skill_validation(),
+            skill_validation_queued=self._has_queued_skill_validation(),
+            pending_skill_count=actionable_count,
+            pending_skill_drafts=draft_summaries,
+            skill_validations=copy.deepcopy(self._skill_validation_states),
         )
 
     def _emit_event(self, kind: str, data: dict[str, Any], **kwargs) -> AppEvent:
@@ -720,11 +800,37 @@ class WeyraAppService:
         elif kind == "compaction_end":
             self._is_compacting = False
             self._emit_event("compaction_end", data if isinstance(data, dict) else {})
+        elif kind == "skill_evolution_start":
+            payload = dict(data) if isinstance(data, dict) else {"value": data}
+            event_id = str(payload.get("event_id") or "") or f"evo_{new_id()}"
+            self._active_evolution_events.add(event_id)
+            self._emit_event("skill_evolution_start", payload)
+        elif kind == "skill_evolution_end":
+            payload = dict(data) if isinstance(data, dict) else {"value": data}
+            event_id = str(payload.get("event_id") or "")
+            if event_id:
+                self._active_evolution_events.discard(event_id)
+            elif self._active_evolution_events:
+                self._active_evolution_events.pop()
+            self._emit_event("skill_evolution_end", payload)
+            if (
+                payload.get("status") == "deferred"
+                and payload.get("reason") == "current_replay_not_approved"
+                and isinstance(payload.get("replay_draft_id"), str)
+                and payload["replay_draft_id"]
+            ):
+                try:
+                    review_payload = self._build_skill_review_available_payload(payload["replay_draft_id"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    review_payload = None
+                if review_payload is not None:
+                    self._emit_event("skill_review_available", review_payload)
         else:
             # 自定义事件通用直通转发
             payload = data if isinstance(data, dict) else {"value": data}
             self._emit_event(kind, payload)
 
+        self._sync_foreground_idle_event()
         # 广播状态变更通知
         snapshot = await self.get_snapshot()
         self._emit_event("state_changed", snapshot.to_dict())
@@ -761,6 +867,7 @@ class WeyraAppService:
             "timestamp": time.time(),
         }
         self._pending_approvals[request_id] = approval_record
+        self._sync_foreground_idle_event()
 
         self._emit_event(
             "approval_requested",
@@ -780,6 +887,7 @@ class WeyraAppService:
             return bool(approved)
         finally:
             self._pending_approvals.pop(request_id, None)
+            self._sync_foreground_idle_event()
             self._emit_event(
                 "approval_resolved",
                 {"request_id": request_id, "approved": future.done() and not future.cancelled() and bool(future.result())},
@@ -878,6 +986,8 @@ class WeyraAppService:
                 self._is_generating = True
                 self._emit_event("turn_start", {"prompt": text})
                 self._active_task = asyncio.create_task(self._run_prompt(text))
+                self._active_task.add_done_callback(lambda _: self._sync_foreground_idle_event())
+                self._sync_foreground_idle_event()
                 receipt = SubmissionReceipt(True, client_request_id, "prompt", "Turn initiated")
         elif mode == "steer":
             if not is_running:
@@ -888,6 +998,8 @@ class WeyraAppService:
             self.agent.follow_up(text)
             if not is_running:
                 self._active_task = asyncio.create_task(self._run_followup())
+                self._active_task.add_done_callback(lambda _: self._sync_foreground_idle_event())
+                self._sync_foreground_idle_event()
             receipt = SubmissionReceipt(True, client_request_id, "followup", "Queued as followup")
         else:
             raise ValueError(f"invalid_input: unknown mode {mode}")
@@ -915,6 +1027,9 @@ class WeyraAppService:
         finally:
             self._is_generating = False
             self._is_cancelling = False
+            if self._active_task is asyncio.current_task():
+                self._active_task = None
+            self._sync_foreground_idle_event()
             snapshot = await self.get_snapshot()
             self._emit_event("state_changed", snapshot.to_dict())
 
@@ -930,6 +1045,9 @@ class WeyraAppService:
         finally:
             self._is_generating = False
             self._is_cancelling = False
+            if self._active_task is asyncio.current_task():
+                self._active_task = None
+            self._sync_foreground_idle_event()
             snapshot = await self.get_snapshot()
             self._emit_event("state_changed", snapshot.to_dict())
 
@@ -1030,6 +1148,7 @@ class WeyraAppService:
             finally:
                 if name == "/branch":
                     self._is_cancelling = False
+                self._sync_foreground_idle_event()
             self.permission_mode = self.agent.permission_mode
             result = outputs[-1] if outputs else None
             if isinstance(result, dict) and result.get("status") in {"rejected", "discarded", "error"}:
@@ -1087,6 +1206,8 @@ class WeyraAppService:
         if self.agent:
             await self.agent.close(close_runtime=False)
             self.agent = None
+        self._active_evolution_events.clear()
+        self._sync_foreground_idle_event()
 
         self.session_generation += 1
         await self._init_agent(session_id)
@@ -1112,6 +1233,8 @@ class WeyraAppService:
         if self.agent:
             await self.agent.close(close_runtime=False)
             self.agent = None
+        self._active_evolution_events.clear()
+        self._sync_foreground_idle_event()
 
         new_sess_id = f"sess_{new_id()}"
         self.session_generation += 1
@@ -1273,13 +1396,1024 @@ class WeyraAppService:
         """
         return self.events.unsubscribe(subscriber_id)
 
+    def _evolution_store(self):
+        """获取当前项目的技能演化存储实例（优先复用已装配 Agent 的实例）。"""
+        if self.agent is not None:
+            return self.agent.evolution
+        from .skill_evolution import EvolutionStore
+        from .skills import SkillStore
+
+        return EvolutionStore(SkillStore(self.project_path))
+
+    def _resolve_skill_validation_config(self) -> tuple[Path | None, str, float]:
+        """解析项目技能验证清单路径与评分门禁参数（不修改配置）。"""
+        if self.agent is not None and self.agent.evolution_validation_gate is not None:
+            gate = self.agent.evolution_validation_gate
+            return (
+                gate.manifest_path,
+                str(getattr(gate, "gate_metric", "hard") or "hard"),
+                float(getattr(gate, "mixed_weight", 0.5)),
+            )
+        evo_cfg = getattr(self.runtime, "skill_evolution", None)
+        if isinstance(evo_cfg, dict) and evo_cfg.get("validation_manifest"):
+            raw = Path(str(evo_cfg["validation_manifest"]))
+            target = raw if raw.is_absolute() else (self.project_path / raw)
+            resolved = target.resolve()
+            if resolved.is_relative_to(self.project_path):
+                return (
+                    resolved,
+                    str(evo_cfg.get("gate_metric", "hard") or "hard"),
+                    float(evo_cfg.get("mixed_weight", 0.5)),
+                )
+        return None, "hard", 0.5
+
+    def _classify_skill_draft(self, info: dict[str, Any]) -> dict[str, Any]:
+        """综合持久化草稿、发布审计与进程内实时状态，推导准确阶段与允许操作集合。"""
+        draft_id = info["draft_id"]
+        review_status = info["review_status"]
+        live_state = self._skill_validation_states.get(draft_id)
+        latest_outcome = info.get("latest_outcome")
+        published = bool(info.get("published"))
+        baseline_drifted = bool(info.get("baseline_drifted"))
+        has_candidate_error = bool(
+            info.get("proposal_error") or info.get("candidate_error") or not info.get("has_prepared_candidate")
+        )
+
+        stage = "pending"
+        allowed_actions: list[str] = []
+        status_reason = ""
+        status_message = ""
+
+        if published:
+            stage = "published"
+            allowed_actions = []
+            status_reason = "updated"
+            status_message = format_skill_evolution_reason("updated", status="updated")
+        elif live_state and live_state.get("status") == "running":
+            stage = "validating"
+            allowed_actions = ["cancel"]
+            status_message = "正在隔离沙箱中验证技能改进"
+        elif live_state and live_state.get("status") == "queued":
+            stage = "queued"
+            allowed_actions = ["cancel"]
+            status_message = "已排入队列，等待当前对话完成后开始验证"
+        elif review_status == "rejected":
+            stage = "rejected"
+            allowed_actions = []
+            status_message = "已选择不学习，原技能保持不变"
+        elif review_status == "archived":
+            stage = "archived"
+            allowed_actions = []
+            status_message = "草稿已归档"
+        elif baseline_drifted:
+            stage = "expired"
+            allowed_actions = ["reject"] if review_status == "pending" else []
+            status_reason = "baseline_drifted"
+            status_message = format_skill_evolution_reason("baseline_drifted", status="conflict")
+        elif has_candidate_error:
+            stage = "expired" if review_status == "pending" else "failed"
+            allowed_actions = ["reject"] if review_status == "pending" else []
+            status_reason = str(info.get("candidate_error") or info.get("proposal_error") or "missing_prepared_candidate")
+            status_message = format_skill_evolution_reason(status_reason, status="rejected")
+        elif review_status == "pending":
+            stage = "pending"
+            allowed_actions = ["approve", "reject"]
+            status_reason = "current_replay_not_approved"
+            status_message = format_skill_evolution_reason("current_replay_not_approved", status="deferred")
+        elif review_status == "approved":
+            if latest_outcome is None:
+                stage = "approved_resumable"
+                allowed_actions = ["resume"]
+                status_message = "上次技能验证未完成，可继续验证"
+            else:
+                out_status = str(latest_outcome.get("status") or "")
+                out_reason = str(latest_outcome.get("reason") or "")
+                if out_status == "updated":
+                    stage = "published"
+                    allowed_actions = []
+                    status_reason = "updated"
+                    status_message = format_skill_evolution_reason("updated", status="updated")
+                elif out_reason in _EXPIRED_OUTCOME_REASONS:
+                    stage = "expired"
+                    allowed_actions = []
+                    status_reason = out_reason
+                    status_message = format_skill_evolution_reason(out_reason, status="conflict")
+                elif out_status in {"deferred", "interrupted"} or (
+                    out_status == "rejected" and out_reason in _RECOVERABLE_REJECT_REASONS
+                ):
+                    stage = "deferred_recoverable"
+                    allowed_actions = ["resume"]
+                    status_reason = out_reason
+                    status_message = format_skill_evolution_reason(out_reason, status=out_status)
+                else:
+                    stage = "failed"
+                    allowed_actions = []
+                    status_reason = out_reason
+                    status_message = format_skill_evolution_reason(out_reason, status=out_status)
+
+        return {
+            "stage": stage,
+            "allowed_actions": allowed_actions,
+            "status_reason": status_reason,
+            "status_message": status_message,
+        }
+
+    def _list_skill_draft_summaries(
+        self,
+        *,
+        skill_id: str | None = None,
+        include_completed: bool = False,
+    ) -> list[dict[str, Any]]:
+        """构建轻量、脱敏的技能草稿摘要列表（供快照与 `/skills` 面板使用）。"""
+        store = self._evolution_store()
+        items: list[dict[str, Any]] = []
+        for raw in store.drafts.list(skill_id=skill_id):
+            draft_id = str(raw.get("id") or "")
+            if not draft_id:
+                continue
+            try:
+                info = store.inspect_draft(draft_id)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            classified = self._classify_skill_draft(info)
+            stage = classified["stage"]
+            if not include_completed and stage in {"rejected", "archived", "published"}:
+                continue
+            items.append({
+                "draft_id": draft_id,
+                "skill_id": info["skill_id"],
+                "name": info["skill_id"],
+                "action": info["action"],
+                "is_create": info["is_create"],
+                "evolution_mode": info["evolution_mode"],
+                "review_status": info["review_status"],
+                "stage": stage,
+                "allowed_actions": classified["allowed_actions"],
+                "status_reason": classified["status_reason"],
+                "status_message": classified["status_message"],
+                "replayable": info["replayable"],
+                "replay_reason": info["replay_reason"],
+                "feedback_summary": info["feedback_summary"],
+                "reasoning": info["reasoning"],
+                "baseline_drifted": info["baseline_drifted"],
+                "baseline_version": info["baseline_version"],
+                "candidate_version": info["candidate_version"],
+                "published": info["published"],
+                "has_suggested_acceptance": info["suggested_acceptance"] is not None,
+            })
+        return items
+
+    def _build_skill_review_available_payload(self, draft_id: str) -> dict[str, Any]:
+        """构建 `skill_review_available` 轻量脱敏事件载荷。"""
+        store = self._evolution_store()
+        info = store.inspect_draft(draft_id)
+        classified = self._classify_skill_draft(info)
+        return {
+            "draft_id": draft_id,
+            "skill_id": info["skill_id"],
+            "name": info["skill_id"],
+            "action": info["action"],
+            "is_create": info["is_create"],
+            "evolution_mode": info["evolution_mode"],
+            "replayable": info["replayable"],
+            "replay_reason": info["replay_reason"],
+            "feedback_summary": info["feedback_summary"],
+            "reasoning": info["reasoning"],
+            "has_suggested_acceptance": info["suggested_acceptance"] is not None,
+            "suggestion_warning": info["suggestion_warning"],
+            "stage": classified["stage"],
+            "allowed_actions": classified["allowed_actions"],
+            "baseline_drifted": info["baseline_drifted"],
+        }
+
+    async def list_skill_drafts(
+        self,
+        *,
+        skill_id: str | None = None,
+        include_completed: bool = False,
+    ) -> list[dict[str, Any]]:
+        """列出工作区内技能演化草稿及其实时阶段状态。
+
+        Args:
+            skill_id: 可选技能名过滤。
+            include_completed: 是否包含已发布、已拒绝或已归档的历史草稿。
+
+        Returns:
+            list[dict[str, Any]]: 脱敏后的轻量草稿摘要列表。
+        """
+        return self._list_skill_draft_summaries(skill_id=skill_id, include_completed=include_completed)
+
+    async def get_skill_draft(self, draft_id: str) -> CommandResult:
+        """获取指定技能草稿的只读完整审阅详情、OCC 快照、预计验证范围与裁判可用性。
+
+        Args:
+            draft_id: 待审草稿 ID。
+
+        Returns:
+            CommandResult: 包含只读审阅详情的结构化结果信封。
+        """
+        from .skill_replay import check_judge_requirements, preview_validation_scope
+
+        store = self._evolution_store()
+        try:
+            info = store.inspect_draft(draft_id)
+        except FileNotFoundError:
+            return CommandResult(False, "not_found", f"未找到技能草稿: {draft_id}")
+        except (OSError, ValueError, TypeError) as err:
+            return CommandResult(False, "invalid_input", str(err))
+
+        classified = self._classify_skill_draft(info)
+        manifest_path, gate_metric, mixed_weight = self._resolve_skill_validation_config()
+        scope = preview_validation_scope(
+            self.project_path,
+            info["draft"],
+            manifest_path,
+            runtime=self.runtime,
+            gate_metric=gate_metric,
+            mixed_weight=mixed_weight,
+            token_limit=self.maintenance_limit,
+        )
+        judge_info = check_judge_requirements(manifest_path, None, runtime=self.runtime)
+        current_mode = self.agent.permission_mode if self.agent is not None else self.permission_mode
+        draft_case = info["draft"].get("case") if isinstance(info["draft"].get("case"), dict) else {}
+
+        data = {
+            "draft_id": info["draft_id"],
+            "skill_id": info["skill_id"],
+            "name": info["skill_id"],
+            "review_status": info["review_status"],
+            "stage": classified["stage"],
+            "allowed_actions": classified["allowed_actions"],
+            "status_reason": classified["status_reason"],
+            "status_message": classified["status_message"],
+            "action": info["action"],
+            "is_create": info["is_create"],
+            "evolution_mode": info["evolution_mode"],
+            "replayable": info["replayable"],
+            "replay_reason": info["replay_reason"],
+            "feedback_summary": info["feedback_summary"],
+            "reasoning": info["reasoning"],
+            "published": info["published"],
+            "latest_outcome": info["latest_outcome"],
+            "baseline_drifted": info["baseline_drifted"],
+            "baseline_version": info["baseline_version"],
+            "candidate_version": info["candidate_version"],
+            "diff": info["diff"],
+            "metadata_changes": info["metadata_changes"],
+            "candidate_body": info["candidate_body"],
+            "candidate_description": info["candidate_description"],
+            "candidate_when_to_use": info["candidate_when_to_use"],
+            "suggested_acceptance": info["suggested_acceptance"],
+            "suggestion_warning": info["suggestion_warning"],
+            "proposal_error": info["proposal_error"],
+            "candidate_error": info["candidate_error"],
+            "has_prepared_candidate": info["has_prepared_candidate"],
+            "review_snapshot": info["review_snapshot"],
+            "validation_scope": scope,
+            "judge_info": judge_info,
+            "permission_mode": current_mode,
+            "permission_allowed": current_mode in _SKILL_MUTATION_MODES,
+            "manifest_path": str(manifest_path) if manifest_path is not None else "",
+            "captured_prompt": strip_ansi(str(draft_case.get("prompt") or "")),
+            "captured_files": {
+                strip_ansi(str(k)): strip_ansi(str(v))
+                for k, v in (draft_case.get("files") or {}).items()
+                if isinstance(k, str) and isinstance(v, str)
+            },
+            "written_paths": list(
+                (draft_case.get("hard_constraints") or {}).get("required_output_paths") or ()
+            ),
+            "case_split": str(draft_case.get("split") or "development"),
+            "case_role": str(draft_case.get("role") or "affected"),
+            "replay_kind": str(draft_case.get("replay_kind") or ""),
+            "live_validation": copy.deepcopy(self._skill_validation_states.get(draft_id)),
+        }
+        return CommandResult(True, "success", "Loaded skill draft details", data)
+
+    @staticmethod
+    def _validate_acceptance_inputs(
+        *,
+        acceptance_mode: str | None,
+        expected_artifacts: dict[str, str] | None,
+        expected_semantic_artifacts: dict[str, Any] | None,
+        rubric: str | None,
+        criteria: list[str] | None,
+        deterministic_only: bool | None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """校验并归一化用户提交的验收条件，防御参数冲突与敏感凭据写入。"""
+        from pathlib import PurePosixPath
+        from .skill_judge import MAX_JUDGE_CRITERIA
+        from .skill_replay import contains_secret
+
+        valid_modes = {"criteria", "expected_artifacts", "expected_semantic_artifacts", "rubric"}
+        if acceptance_mode is not None and acceptance_mode not in valid_modes:
+            return None, f"不支持的验收方式: {acceptance_mode}"
+
+        def _valid_rel_path(rel: Any) -> bool:
+            if not isinstance(rel, str) or not rel or any(ch in rel for ch in "\x00\\:"):
+                return False
+            p = PurePosixPath(rel)
+            if (
+                not p.parts
+                or p.is_absolute()
+                or p.as_posix() != rel
+                or not {"..", ".weyra", ".git"}.isdisjoint(p.parts)
+                or any(part.startswith(".env") for part in p.parts)
+                or contains_secret(rel)
+            ):
+                return False
+            return True
+
+        clean_criteria: list[str] | None = None
+        if criteria is not None:
+            if not isinstance(criteria, list) or any(not isinstance(item, str) for item in criteria):
+                return None, "检查条目必须是字符串列表"
+            cleaned: list[str] = []
+            seen: set[str] = set()
+            for item in criteria:
+                s = strip_ansi(item).strip()
+                if not s:
+                    continue
+                if len(s) > 200:
+                    return None, "单条检查要求长度不能超过 200 字符"
+                if contains_secret(s):
+                    return None, "验收条件中包含疑似密钥或凭据，已拒绝写入"
+                if s not in seen:
+                    seen.add(s)
+                    cleaned.append(s)
+            if len(cleaned) > MAX_JUDGE_CRITERIA:
+                return None, f"检查要求最多支持 {MAX_JUDGE_CRITERIA} 条"
+            clean_criteria = cleaned
+
+        clean_rubric: str | None = None
+        if rubric is not None:
+            if not isinstance(rubric, str):
+                return None, "综合检查要求必须是字符串"
+            r = strip_ansi(rubric).strip()
+            if len(r) > 2000:
+                return None, "综合检查要求长度不能超过 2000 字符"
+            if contains_secret(r):
+                return None, "综合检查要求中包含疑似密钥或凭据，已拒绝写入"
+            clean_rubric = r
+
+        clean_artifacts: dict[str, str] | None = None
+        if expected_artifacts is not None:
+            if not isinstance(expected_artifacts, dict):
+                return None, "固定文件答案必须是路径到内容的字典"
+            clean_artifacts = {}
+            for rel, val in expected_artifacts.items():
+                if not _valid_rel_path(rel):
+                    return None, f"非法的期望输出文件路径: {rel}"
+                if not isinstance(val, str) or "\x00" in val or contains_secret(val):
+                    return None, "固定文件答案包含二进制数据或疑似凭据，已拒绝写入"
+                clean_artifacts[rel] = val
+
+        clean_semantic: dict[str, Any] | None = None
+        if expected_semantic_artifacts is not None:
+            if not isinstance(expected_semantic_artifacts, dict):
+                return None, "JSON 关键字段检查必须是路径到规则字典的映射"
+            clean_semantic = {}
+            for rel, spec in expected_semantic_artifacts.items():
+                if not _valid_rel_path(rel):
+                    return None, f"非法的期望 JSON 文件路径: {rel}"
+                if not isinstance(spec, dict):
+                    return None, f"文件 {rel} 的语义检查规则必须是 JSON 对象"
+                if contains_secret(json.dumps(spec, ensure_ascii=False)):
+                    return None, "JSON 语义检查规则包含疑似凭据，已拒绝写入"
+                clean_semantic[rel] = spec
+
+        # P0-3: 显式拦截冲突的 deterministic_only 与主观验收条件组合
+        has_subjective = bool(clean_criteria) or bool(clean_rubric)
+        if deterministic_only is True and (
+            has_subjective or acceptance_mode in {"criteria", "rubric"}
+        ):
+            return None, "deterministic_only 不能与主观 criteria 或 rubric 验收条件同时使用"
+
+        if acceptance_mode == "criteria":
+            if not clean_criteria:
+                return None, "请至少填写 1 条明确的检查要求"
+            return {
+                "criteria": clean_criteria,
+                "rubric": None,
+                "expected_artifacts": None,
+                "expected_semantic_artifacts": None,
+                "deterministic_only": False,
+            }, None
+        if acceptance_mode == "rubric":
+            if not clean_rubric:
+                return None, "请填写明确的综合检查要求"
+            return {
+                "criteria": None,
+                "rubric": clean_rubric,
+                "expected_artifacts": None,
+                "expected_semantic_artifacts": None,
+                "deterministic_only": False,
+            }, None
+        if acceptance_mode == "expected_artifacts":
+            if not clean_artifacts:
+                return None, "请至少提供 1 个期望输出文件路径及内容"
+            return {
+                "criteria": None,
+                "rubric": None,
+                "expected_artifacts": clean_artifacts,
+                "expected_semantic_artifacts": None,
+                "deterministic_only": True,
+            }, None
+        if acceptance_mode == "expected_semantic_artifacts":
+            if not clean_semantic or not any(val != {} for val in clean_semantic.values()):
+                return None, "请至少提供 1 个包含有效检查项的 JSON 路径规则"
+            return {
+                "criteria": None,
+                "rubric": None,
+                "expected_artifacts": None,
+                "expected_semantic_artifacts": clean_semantic,
+                "deterministic_only": True,
+            }, None
+
+        # 未指定 acceptance_mode 时保留直接 API 调用兼容性
+        return {
+            "criteria": clean_criteria if clean_criteria else None,
+            "rubric": clean_rubric if clean_rubric else None,
+            "expected_artifacts": clean_artifacts if clean_artifacts else None,
+            "expected_semantic_artifacts": clean_semantic if clean_semantic else None,
+            "deterministic_only": deterministic_only,
+        }, None
+
+    async def approve_skill_draft(
+        self,
+        draft_id: str,
+        *,
+        acceptance_mode: str | None = None,
+        expected_artifacts: dict[str, str] | None = None,
+        expected_semantic_artifacts: dict[str, Any] | None = None,
+        rubric: str | None = None,
+        criteria: list[str] | None = None,
+        deterministic_only: bool | None = None,
+        reconstruction: dict[str, Any] | None = None,
+        expected_snapshot: dict[str, Any] | None = None,
+        auto_resume: bool = True,
+    ) -> CommandResult:
+        """确认待审技能草稿的验收标准、登记开发集回归用例并可选自动触发隔离验证。
+
+        强制执行严格权限策略（仅 `acceptEdits` / `bypassPermissions`）、P0-3 参数互斥校验、
+        P0-4 全清单裁判路由预检及 P1-7 审批锁内原子 OCC 与基线漂移校验。
+        """
+        from .skill_replay import _reconstruction_inputs, check_judge_requirements
+
+        if self.lifecycle != "ready" or self.agent is None:
+            return CommandResult(False, "closed", "Service is not ready")
+
+        current_mode = self.agent.permission_mode
+        if current_mode not in _SKILL_MUTATION_MODES:
+            return CommandResult(
+                False,
+                "permission_denied",
+                format_skill_evolution_reason("Permission denied"),
+            )
+
+        manifest_path, _, _ = self._resolve_skill_validation_config()
+        if manifest_path is None:
+            return CommandResult(False, "missing_manifest", "未配置技能验证清单（validation_manifest）")
+
+        normalized, err = self._validate_acceptance_inputs(
+            acceptance_mode=acceptance_mode,
+            expected_artifacts=expected_artifacts,
+            expected_semantic_artifacts=expected_semantic_artifacts,
+            rubric=rubric,
+            criteria=criteria,
+            deterministic_only=deterministic_only,
+        )
+        if err is not None or normalized is None:
+            return CommandResult(False, "invalid_input", err or "无效的验收条件")
+
+        active_task = self._skill_validation_tasks.get(draft_id)
+        if active_task is not None and not active_task.done():
+            return CommandResult(False, "busy", "该技能草稿正在排队或验证中")
+
+        store = self._evolution_store()
+        try:
+            info = store.inspect_draft(draft_id)
+        except FileNotFoundError:
+            return CommandResult(False, "not_found", f"未找到技能草稿: {draft_id}")
+        except (OSError, ValueError, TypeError) as exc:
+            return CommandResult(False, "invalid_input", str(exc))
+
+        if info["published"]:
+            return CommandResult(False, "already_published", "该候选技能已发布，无需重复确认")
+        if info["review_status"] not in {"pending", "approved"}:
+            return CommandResult(
+                False,
+                "invalid_state",
+                f"当前草稿状态为 {info['review_status']}，无法确认学习",
+            )
+        if info["baseline_drifted"]:
+            return CommandResult(
+                False,
+                "baseline_drifted",
+                format_skill_evolution_reason("baseline_drifted"),
+            )
+        if info["proposal_error"] or info["candidate_error"] or not info["has_prepared_candidate"]:
+            reason = info["candidate_error"] or info["proposal_error"] or "missing_prepared_candidate"
+            return CommandResult(False, "invalid_candidate", format_skill_evolution_reason(reason))
+
+        # P0-4: 在写入验证清单前，以与 SkillValidationGate.__init__ 完全一致的规则预检全清单裁判路由
+        candidate_case = copy.deepcopy(info["draft"]["case"])
+        if reconstruction is not None:
+            try:
+                r_prompt, r_files, r_writable = _reconstruction_inputs(reconstruction)
+            except ValueError as exc:
+                return CommandResult(False, "invalid_input", str(exc))
+            candidate_case.update(
+                prompt=r_prompt,
+                files=r_files,
+                replay_kind="reconstructed",
+                rubric="",
+                output_mode="text",
+                expected_artifacts={},
+                hard_constraints={
+                    "protected_input_paths": sorted(set(r_files) - set(r_writable)),
+                    "writable_input_paths": r_writable,
+                },
+            )
+            candidate_case.pop("criteria", None)
+            candidate_case.pop("deterministic_only", None)
+        if normalized["expected_artifacts"] is not None:
+            candidate_case["expected_artifacts"] = dict(normalized["expected_artifacts"])
+        if normalized["expected_semantic_artifacts"] is not None:
+            candidate_case.setdefault("hard_constraints", {})["expected_semantic_artifacts"] = dict(
+                normalized["expected_semantic_artifacts"]
+            )
+        if normalized["rubric"] is not None:
+            candidate_case["rubric"] = normalized["rubric"]
+        if normalized["criteria"] is not None:
+            candidate_case["criteria"] = list(normalized["criteria"])
+        if normalized["deterministic_only"] is not None:
+            candidate_case["deterministic_only"] = normalized["deterministic_only"]
+
+        try:
+            judge_check = check_judge_requirements(manifest_path, candidate_case, runtime=self.runtime)
+        except (OSError, ValueError, TypeError) as exc:
+            return CommandResult(False, "invalid_input", str(exc))
+        if judge_check["missing_judge"]:
+            return CommandResult(
+                False,
+                "missing_skill_judge_route",
+                format_skill_evolution_reason("missing_skill_judge_route"),
+                data=judge_check,
+            )
+
+        def _check_live_baseline(live_draft: dict[str, Any]) -> None:
+            if store.is_draft_published(live_draft):
+                raise ValueError("stale_draft: Candidate has already been published")
+            prepared = live_draft.get("prepared_candidate") or {}
+            is_create = bool(prepared.get("is_create")) or prepared.get("action") == "create"
+            target_name = str(prepared.get("name") or live_draft.get("skill_id") or "")
+            live_catalog = store.skills.capture_catalog()
+            if is_create:
+                if target_name in live_catalog:
+                    raise ValueError("baseline_drifted: Target skill already exists")
+            else:
+                live_skill = live_catalog.get(target_name)
+                if live_skill is None or live_skill.identity() != prepared.get("baseline_identity"):
+                    raise ValueError("baseline_drifted: Live skill changed before approval")
+
+        try:
+            approved = store.drafts.approve(
+                draft_id,
+                manifest_path,
+                split="development",
+                role="affected",
+                expected_artifacts=normalized["expected_artifacts"],
+                expected_semantic_artifacts=normalized["expected_semantic_artifacts"],
+                rubric=normalized["rubric"],
+                criteria=normalized["criteria"],
+                deterministic_only=normalized["deterministic_only"],
+                reconstruction=reconstruction,
+                expected_snapshot=expected_snapshot,
+                live_baseline_check=_check_live_baseline,
+            )
+        except ValueError as exc:
+            raw = str(exc)
+            if raw.startswith("stale_draft:"):
+                return CommandResult(
+                    False,
+                    "stale_draft",
+                    "草稿、候选或原技能自打开审批以来已发生变化，请刷新后再确认",
+                )
+            if raw.startswith("baseline_drifted:"):
+                return CommandResult(
+                    False,
+                    "baseline_drifted",
+                    format_skill_evolution_reason("baseline_drifted"),
+                )
+            return CommandResult(False, "invalid_input", format_skill_evolution_reason(raw))
+        except OSError as exc:
+            return CommandResult(False, "io_error", str(exc))
+
+        snapshot = await self.get_snapshot()
+        self._emit_event("state_changed", snapshot.to_dict())
+
+        if not auto_resume:
+            return CommandResult(
+                True,
+                "approved",
+                "已确认学习标准并登记开发集回归测试",
+                data={"approval": approved},
+            )
+
+        resume_res = await self.resume_skill_draft(draft_id)
+        return CommandResult(
+            ok=resume_res.ok,
+            code="approved_and_resumed" if resume_res.ok else resume_res.code,
+            message=resume_res.message,
+            data={"approval": approved, "resume": resume_res.data},
+        )
+
+    async def reject_skill_draft(self, draft_id: str, *, archive: bool = False) -> CommandResult:
+        """拒绝或归档尚未审批的待审技能草稿（仅允许 `pending`，0 模型调用）。
+
+        Args:
+            draft_id: 待审草稿 ID。
+            archive: 为 True 时标记为 `archived`，否则标记为 `rejected`。
+
+        Returns:
+            CommandResult: 结构化操作结果信封。
+        """
+        if self.lifecycle != "ready" or self.agent is None:
+            return CommandResult(False, "closed", "Service is not ready")
+
+        if self.agent.permission_mode not in _SKILL_MUTATION_MODES:
+            return CommandResult(
+                False,
+                "permission_denied",
+                format_skill_evolution_reason("Permission denied"),
+            )
+
+        active_task = self._skill_validation_tasks.get(draft_id)
+        if active_task is not None and not active_task.done():
+            return CommandResult(False, "busy", "该技能草稿正在验证中，无法拒绝")
+
+        store = self._evolution_store()
+        target_status = "archived" if archive else "rejected"
+        try:
+            updated = store.drafts.set_status(draft_id, target_status, expected_status="pending")
+        except FileNotFoundError:
+            return CommandResult(False, "not_found", f"未找到技能草稿: {draft_id}")
+        except ValueError as exc:
+            raw = str(exc)
+            if raw.startswith("invalid_state:"):
+                return CommandResult(
+                    False,
+                    "invalid_state",
+                    "仅待审（pending）草稿可执行拒绝或归档，已审批草稿不可直接拒绝",
+                )
+            return CommandResult(False, "invalid_input", raw)
+
+        snapshot = await self.get_snapshot()
+        self._emit_event("state_changed", snapshot.to_dict())
+        msg = "已归档技能草稿" if archive else "已选择不学习，原技能保持不变"
+        return CommandResult(True, target_status, msg, data={"draft_id": draft_id, "draft": updated})
+
+    async def resume_skill_draft(self, draft_id: str) -> CommandResult:
+        """在独立 Session / Budget / RunContext 中排队并执行已审批草稿的隔离验证与发布。
+
+        Args:
+            draft_id: 已审批草稿 ID。
+
+        Returns:
+            CommandResult: 排队/启动调度结果信封。
+        """
+        from .skill_replay import check_judge_requirements
+
+        if self.lifecycle != "ready" or self.agent is None:
+            return CommandResult(False, "closed", "Service is not ready")
+
+        if self.agent.permission_mode not in _SKILL_MUTATION_MODES:
+            return CommandResult(
+                False,
+                "permission_denied",
+                format_skill_evolution_reason("Permission denied"),
+            )
+
+        existing_task = self._skill_validation_tasks.get(draft_id)
+        if existing_task is not None and not existing_task.done():
+            return CommandResult(False, "already_running", "该技能草稿已在验证队列或执行中")
+
+        manifest_path, gate_metric, mixed_weight = self._resolve_skill_validation_config()
+        if manifest_path is None:
+            return CommandResult(False, "missing_manifest", "未配置技能验证清单（validation_manifest）")
+
+        store = self._evolution_store()
+        try:
+            info = store.inspect_draft(draft_id)
+        except FileNotFoundError:
+            return CommandResult(False, "not_found", f"未找到技能草稿: {draft_id}")
+        except (OSError, ValueError, TypeError) as exc:
+            return CommandResult(False, "invalid_input", str(exc))
+
+        classified = self._classify_skill_draft(info)
+        if classified["stage"] == "published":
+            return CommandResult(False, "already_published", "该候选技能已完成发布")
+        if info["review_status"] != "approved":
+            return CommandResult(False, "invalid_state", "请先确认学习标准后再启动验证")
+        if classified["stage"] not in {"approved_resumable", "deferred_recoverable"}:
+            return CommandResult(
+                False,
+                "invalid_state",
+                classified["status_message"] or "当前草稿状态不允许继续验证",
+            )
+
+        try:
+            judge_check = check_judge_requirements(manifest_path, None, runtime=self.runtime)
+        except (OSError, ValueError, TypeError) as exc:
+            return CommandResult(False, "invalid_input", str(exc))
+        if judge_check["missing_judge"]:
+            return CommandResult(
+                False,
+                "missing_skill_judge_route",
+                format_skill_evolution_reason("missing_skill_judge_route"),
+                data=judge_check,
+            )
+
+        skill_id = info["skill_id"]
+        expected_generation = self.session_generation
+        will_queue = self._is_foreground_busy() or self._skill_validation_queue_lock.locked()
+        self._skill_validation_states[draft_id] = {
+            "draft_id": draft_id,
+            "skill_id": skill_id,
+            "name": skill_id,
+            "status": "queued",
+            "queued_at": time.time(),
+            "reason": "",
+            "user_message": "已排入队列，等待当前对话完成后开始验证" if will_queue else "正在准备隔离验证",
+        }
+        if will_queue:
+            self._emit_event(
+                "skill_validation_queued",
+                {"draft_id": draft_id, "skill_id": skill_id, "name": skill_id},
+            )
+
+        task = asyncio.create_task(
+            self._run_skill_validation(
+                draft_id,
+                skill_id=skill_id,
+                manifest_path=manifest_path,
+                expected_generation=expected_generation,
+                gate_metric=gate_metric,
+                mixed_weight=mixed_weight,
+            )
+        )
+        self._skill_validation_tasks[draft_id] = task
+        snapshot = await self.get_snapshot()
+        self._emit_event("state_changed", snapshot.to_dict())
+        return CommandResult(
+            True,
+            "queued" if will_queue else "started",
+            "已排入验证队列，等待当前对话完成" if will_queue else "已启动隔离验证",
+            data={"draft_id": draft_id, "skill_id": skill_id, "queued": will_queue},
+        )
+
+    async def _run_skill_validation(
+        self,
+        draft_id: str,
+        *,
+        skill_id: str,
+        manifest_path: Path,
+        expected_generation: int,
+        gate_metric: str,
+        mixed_weight: float,
+    ) -> None:
+        """串行排队并在独立资源中执行 `resume_replay_draft()`，保证不自我死锁与完整清理。"""
+        from .skill_replay import check_judge_requirements, resume_replay_draft
+
+        finished_emitted = False
+
+        async def _finish(
+            status: str,
+            reason: str,
+            *,
+            summary: dict[str, Any] | None = None,
+        ) -> None:
+            nonlocal finished_emitted
+            finished_emitted = True
+            payload = dict(summary) if summary is not None else {
+                "draft_id": draft_id,
+                "name": skill_id,
+                "status": status,
+                "reason": reason,
+                "user_message": format_skill_evolution_reason(reason, status=status),
+                "version": None,
+                "base_version": None,
+                "evolution_mode": "maintenance",
+                "judge_mode": "",
+                "current_repair_passed": None,
+                "history_regression_count": 0,
+                "history_regression_passed": 0,
+                "has_validation_cases": False,
+                "validation_count": 0,
+                "validation_passed": 0,
+                "validation_summary_text": "无独立验证题",
+                "known_baseline_failures": [],
+                "case_rows": [],
+            }
+            payload.setdefault("draft_id", draft_id)
+            payload["skill_id"] = skill_id
+            payload["name"] = payload.get("name") or skill_id
+            self._skill_validation_states[draft_id] = {
+                **payload,
+                "status": "finished",
+                "outcome_status": payload["status"],
+                "finished_at": time.time(),
+            }
+            self._emit_event("skill_validation_finished", payload)
+            if self.lifecycle == "ready":
+                snap = await self.get_snapshot()
+                self._emit_event("state_changed", snap.to_dict())
+
+        try:
+            async with self._skill_validation_queue_lock:
+                # 取得串行锁后，必须等待前台空闲并再次复核所有前置条件（防御并发与权限切换）
+                while self._is_foreground_busy():
+                    if self.lifecycle != "ready" or self.session_generation != expected_generation:
+                        await _finish("interrupted", "Resume cancelled")
+                        return
+                    try:
+                        await asyncio.wait_for(self._foreground_idle_event.wait(), timeout=0.1)
+                    except asyncio.TimeoutError:
+                        continue
+
+                if self.lifecycle != "ready" or self.agent is None:
+                    await _finish("interrupted", "Resume cancelled")
+                    return
+                if self.session_generation != expected_generation:
+                    await _finish("interrupted", "Resume cancelled")
+                    return
+                current_perm = self.agent.permission_mode
+                if current_perm not in _SKILL_MUTATION_MODES:
+                    await _finish("rejected", "Permission denied")
+                    return
+
+                store = self._evolution_store()
+                try:
+                    live_info = store.inspect_draft(draft_id)
+                except (OSError, ValueError, TypeError) as exc:
+                    await _finish("deferred", str(exc))
+                    return
+                if live_info["published"]:
+                    await _finish("updated", "updated")
+                    return
+                if live_info["review_status"] != "approved":
+                    await _finish("rejected", "approval_not_finalized")
+                    return
+                if live_info["baseline_drifted"]:
+                    await _finish("conflict", "baseline_drifted")
+                    return
+                judge_check = check_judge_requirements(manifest_path, None, runtime=self.runtime)
+                if judge_check["missing_judge"]:
+                    await _finish("deferred", "missing_skill_judge_route")
+                    return
+
+                self._skill_validation_states[draft_id] = {
+                    "draft_id": draft_id,
+                    "skill_id": skill_id,
+                    "name": skill_id,
+                    "status": "running",
+                    "started_at": time.time(),
+                    "reason": "",
+                    "user_message": "正在隔离沙箱中验证技能改进",
+                }
+                self._emit_event(
+                    "skill_validation_started",
+                    {"draft_id": draft_id, "skill_id": skill_id, "name": skill_id},
+                )
+                snap = await self.get_snapshot()
+                self._emit_event("state_changed", snap.to_dict())
+
+                res = await resume_replay_draft(
+                    self.project_path,
+                    draft_id,
+                    manifest_path,
+                    runtime=self.runtime,
+                    permission_mode=current_perm,
+                    owns_runtime=False,
+                    token_limit=self.maintenance_limit,
+                    gate_metric=gate_metric,
+                    mixed_weight=mixed_weight,
+                )
+                summary = summarize_skill_validation_result(res)
+                if not summary["draft_id"]:
+                    summary["draft_id"] = draft_id
+                await _finish(summary["status"], summary["reason"], summary=summary)
+        except asyncio.CancelledError:
+            if not finished_emitted:
+                self._skill_validation_states[draft_id] = {
+                    "draft_id": draft_id,
+                    "skill_id": skill_id,
+                    "name": skill_id,
+                    "status": "finished",
+                    "outcome_status": "interrupted",
+                    "reason": "Resume cancelled",
+                    "user_message": format_skill_evolution_reason("Resume cancelled", status="interrupted"),
+                    "finished_at": time.time(),
+                }
+                if self.lifecycle != "closed":
+                    self._emit_event(
+                        "skill_validation_finished",
+                        {
+                            "draft_id": draft_id,
+                            "skill_id": skill_id,
+                            "name": skill_id,
+                            "status": "interrupted",
+                            "reason": "Resume cancelled",
+                            "user_message": format_skill_evolution_reason(
+                                "Resume cancelled", status="interrupted"
+                            ),
+                            "case_rows": [],
+                            "has_validation_cases": False,
+                            "validation_summary_text": "无独立验证题",
+                        },
+                    )
+            raise
+        except Exception as exc:
+            if not finished_emitted:
+                await _finish("deferred", f"Validation execution failed: {type(exc).__name__}")
+        finally:
+            if self._skill_validation_tasks.get(draft_id) is asyncio.current_task():
+                self._skill_validation_tasks.pop(draft_id, None)
+            # 若任务尚未转为终态则清理僵尸状态，防止 activity 永久滞留 maintaining
+            st = self._skill_validation_states.get(draft_id)
+            if st is not None and st.get("status") in {"queued", "running"}:
+                self._skill_validation_states.pop(draft_id, None)
+            if self.lifecycle == "ready" and not finished_emitted:
+                try:
+                    snap = await self.get_snapshot()
+                    self._emit_event("state_changed", snap.to_dict())
+                except Exception:
+                    pass
+
+    async def cancel_skill_validation(self, draft_id: str) -> CommandResult:
+        """取消正在排队或运行中的指定技能验证任务并等待其安全清理。
+
+        Args:
+            draft_id: 目标草稿 ID。
+
+        Returns:
+            CommandResult: 取消操作结果信封。
+        """
+        task = self._skill_validation_tasks.get(draft_id)
+        if task is None or task.done():
+            return CommandResult(False, "not_running", "当前没有排队或运行中的该技能验证任务")
+        prior_state = self._skill_validation_states.get(draft_id) or {}
+        skill_id = str(prior_state.get("skill_id") or prior_state.get("name") or "")
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+        # 防御任务在首次进入协程体之前即被取消导致其 finally 未执行
+        if self._skill_validation_tasks.get(draft_id) is task:
+            self._skill_validation_tasks.pop(draft_id, None)
+        cur_state = self._skill_validation_states.get(draft_id)
+        if cur_state is not None and cur_state.get("status") in {"queued", "running"}:
+            self._skill_validation_states[draft_id] = {
+                "draft_id": draft_id,
+                "skill_id": skill_id,
+                "name": skill_id,
+                "status": "finished",
+                "outcome_status": "interrupted",
+                "reason": "Resume cancelled",
+                "user_message": format_skill_evolution_reason("Resume cancelled", status="interrupted"),
+                "finished_at": time.time(),
+            }
+            if self.lifecycle != "closed":
+                self._emit_event(
+                    "skill_validation_finished",
+                    {
+                        "draft_id": draft_id,
+                        "skill_id": skill_id,
+                        "name": skill_id,
+                        "status": "interrupted",
+                        "reason": "Resume cancelled",
+                        "user_message": format_skill_evolution_reason(
+                            "Resume cancelled", status="interrupted"
+                        ),
+                        "case_rows": [],
+                        "has_validation_cases": False,
+                        "validation_summary_text": "无独立验证题",
+                    },
+                )
+        if self.lifecycle == "ready":
+            snap = await self.get_snapshot()
+            self._emit_event("state_changed", snap.to_dict())
+        return CommandResult(True, "cancelled", "已取消本次技能验证", data={"draft_id": draft_id})
+
     async def close(self) -> CommandResult:
         """优雅关闭服务中枢，释放运行时、驳回未决审批并销毁事件总线。
 
         【执行流程】
         1. 状态置为 "closing"；
         2. 唤醒并以 False 结果清空所有待决工具审批；
-        3. 协同取消当前活跃的推理任务；
+        3. 协同取消当前活跃的前台推理任务与全部技能验证任务（先于 Runtime 关闭）；
         4. 关闭 Agent 底层会话并视情况释放模型运行时；
         5. 关闭事件总线，状态最终迁移至 "closed"。
 
@@ -1287,6 +2421,7 @@ class WeyraAppService:
             CommandResult: 关闭操作执行结果信封。
         """
         self.lifecycle = "closing"
+        self._foreground_idle_event.set()
         # 释放前驳回所有挂起中的待决审批
         for req_id, item in list(self._pending_approvals.items()):
             fut = item["future"]
@@ -1299,6 +2434,18 @@ class WeyraAppService:
                 await asyncio.wait_for(self._active_task, timeout=2.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
+
+        # 必须在关闭共享 runtime 前排干所有借用 runtime 的技能验证任务
+        val_tasks = [t for t in list(self._skill_validation_tasks.values()) if not t.done()]
+        for task in val_tasks:
+            task.cancel()
+        if val_tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*val_tasks, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+        self._skill_validation_tasks.clear()
+        self._active_evolution_events.clear()
 
         if self.agent:
             try:

@@ -30,6 +30,7 @@ from weyra.tui.modals import (
     ModelPickerModal,
     OutputViewerModal,
     SessionPickerModal,
+    SkillReviewModal,
     SkillViewerModal,
 )
 from weyra.tui.state import UIState
@@ -94,6 +95,7 @@ class WeyraTUIApp(App[None]):
         self._subscription: Subscription | None = None
         self._event_task: asyncio.Task | None = None
         self._active_approval_modal: ApprovalModal | None = None
+        self._active_skill_review_modal: SkillReviewModal | None = None
 
     def compose(self) -> ComposeResult:
         """构建全屏终端应用的顶层组件布局树。
@@ -141,6 +143,20 @@ class WeyraTUIApp(App[None]):
         else:
             self.chat_view.show_welcome(self.ui_state.project_name)
 
+        # P0-6: 进程重启后从持久化草稿恢复可继续验证提示，绝不伪造运行中状态
+        resumable = [
+            item
+            for item in snapshot.pending_skill_drafts
+            if item.get("stage") in {"approved_resumable", "deferred_recoverable"}
+        ]
+        if resumable:
+            names = "、".join(str(item.get("skill_id") or "") for item in resumable[:3])
+            self.chat_view.add_notice(
+                "技能验证恢复提示",
+                f"上次技能验证未完成（{names}），可按 F3 或输入 /skills 打开技能面板继续验证。",
+                kind="warning",
+            )
+
         # 将焦点初始化在底部输入编辑框
         self.editor_area.editor.focus()
 
@@ -184,6 +200,10 @@ class WeyraTUIApp(App[None]):
                     for approval in snapshot.pending_approvals:
                         if not self._active_approval_modal or self._active_approval_modal.request_id != approval["request_id"]:
                             self._handle_approval_requested(approval)
+                    for did, val_state in snapshot.skill_validations.items():
+                        vstatus = str(val_state.get("status") or "")
+                        if vstatus in {"queued", "running", "finished"}:
+                            self.chat_view.update_skill_validation(did, vstatus, val_state)
                     self.status_bar.update_status(self.ui_state)
                     continue
                 if event is None:
@@ -259,6 +279,14 @@ class WeyraTUIApp(App[None]):
         elif kind == "compaction_end":
             success = data.get("success", False)
             self.chat_view.add_notice("上下文压缩", "检查点已保存" if success else "未发布新摘要，保留原有上下文", kind="compaction")
+        elif kind == "skill_review_available":
+            self.chat_view.add_skill_suggestion(data)
+        elif kind == "skill_validation_queued":
+            self.chat_view.update_skill_validation(str(data.get("draft_id") or ""), "queued", data)
+        elif kind == "skill_validation_started":
+            self.chat_view.update_skill_validation(str(data.get("draft_id") or ""), "running", data)
+        elif kind == "skill_validation_finished":
+            self.chat_view.update_skill_validation(str(data.get("draft_id") or ""), "finished", data)
         elif kind == "service_error":
             self.chat_view.add_notice("运行异常", data.get("message", "未知错误"), kind="error")
 
@@ -496,43 +524,111 @@ class WeyraTUIApp(App[None]):
         self.push_screen(modal, _on_session_picked)
 
     async def action_open_skills(self, *, submitted_cmd: str | None = None) -> None:
-        """打开技能查看与版本回滚模态窗口。
-
-        【架构定位】
-        响应 F3 / Ctrl+K 快捷键或 `/skills` 指令，展示内置技能与自演化技能目录，并支持版本回滚。
-
-        【开源设计思想与架构血统】
-        对接技能演化存储（`EvolutionStore`），通过调用 `/skill-rollback <name> <ver>`
-        实现针对已演化技能安全无损的版本撤销与历史溯源。
-
-        Args:
-            submitted_cmd: 触发本操作的原始命令行字符串。
-        """
+        """打开技能查看、待学习建议管理与版本回滚模态窗口。"""
         res = await self.service.execute_command("/skills", client_request_id=f"cmd_{new_id()}")
         skills_data = res.data if isinstance(res.data, list) else []
-        modal = SkillViewerModal(skills_data, no_color=self.ui_state.no_color)
+        pending_drafts = await self.service.list_skill_drafts(include_completed=False)
+        perm_allowed = self.ui_state.permission_mode in {"acceptEdits", "bypassPermissions"}
+        modal = SkillViewerModal(
+            skills_data,
+            pending_drafts=pending_drafts,
+            permission_allowed=perm_allowed,
+            no_color=self.ui_state.no_color,
+        )
 
-        async def _on_rollback_picked(rollback_target: tuple[str, str] | None) -> None:
-            """技能版本选择完成后的异步回调：发起回滚请求。
-
-            Args:
-                rollback_target: 待回滚的 `(skill_name, version)` 二元组，`None` 表示放弃。
-            """
+        async def _on_skills_modal_closed(result: tuple[str, str] | dict[str, Any] | None) -> None:
             if submitted_cmd:
                 self.editor_area.on_submission_finished(success=True, is_command=True, submitted_text=submitted_cmd)
-            if rollback_target is None:
+            if result is None:
                 return
-            name, ver = rollback_target
+            if isinstance(result, dict):
+                action = result.get("action")
+                draft_id = str(result.get("draft_id") or "")
+                if not draft_id:
+                    return
+                if action == "inspect":
+                    await self._open_skill_review_modal(draft_id)
+                elif action == "resume":
+                    await self._resume_skill_draft(draft_id)
+                elif action == "reject":
+                    await self._reject_skill_draft(draft_id)
+                return
+            name, ver = result
             rb_res = await self.service.execute_command(
                 shlex.join(["/skill-rollback", name, ver]), client_request_id=f"cmd_{new_id()}"
             )
             if rb_res.ok:
-                result = rb_res.data if isinstance(rb_res.data, dict) else {}
-                self.chat_view.add_notice("技能回滚", f"已恢复 {name} 的 {ver} 正文，新版本：{result.get('version', '请查看历史')}")
+                data = rb_res.data if isinstance(rb_res.data, dict) else {}
+                self.chat_view.add_notice("技能回滚", f"已恢复 {name} 的 {ver} 正文，新版本：{data.get('version', '请查看历史')}")
             else:
                 self.chat_view.add_notice("技能回滚失败", rb_res.message, kind="error")
 
-        self.push_screen(modal, _on_rollback_picked)
+        self.push_screen(modal, _on_skills_modal_closed)
+
+    async def _open_skill_review_modal(self, draft_id: str) -> None:
+        """拉取只读草稿详情并弹出独立于工具权限弹窗的技能审阅模态框。"""
+        res = await self.service.get_skill_draft(draft_id)
+        if not res.ok or not isinstance(res.data, dict):
+            self.chat_view.add_notice("无法打开技能审阅", res.message, kind="warning")
+            return
+        modal = SkillReviewModal(res.data, no_color=self.ui_state.no_color)
+        self._active_skill_review_modal = modal
+
+        async def _on_review_decided(decision: dict[str, Any] | None) -> None:
+            self._active_skill_review_modal = None
+            if decision is None:
+                return
+            action = decision.get("action")
+            did = str(decision.get("draft_id") or draft_id)
+            if action == "approve":
+                app_res = await self.service.approve_skill_draft(
+                    did,
+                    acceptance_mode=decision.get("acceptance_mode"),
+                    criteria=decision.get("criteria"),
+                    rubric=decision.get("rubric"),
+                    expected_artifacts=decision.get("expected_artifacts"),
+                    expected_semantic_artifacts=decision.get("expected_semantic_artifacts"),
+                    reconstruction=decision.get("reconstruction"),
+                    expected_snapshot=decision.get("expected_snapshot"),
+                    auto_resume=True,
+                )
+                if app_res.ok:
+                    card = self.chat_view.skill_suggestion_cards.get(did)
+                    if card is not None and card.is_mounted:
+                        card.mark_resolved("已确认学习标准并提交隔离验证。")
+                else:
+                    self.chat_view.add_notice("技能审批未通过", app_res.message, kind="error")
+            elif action == "reject":
+                await self._reject_skill_draft(did)
+            elif action == "resume":
+                await self._resume_skill_draft(did)
+            elif action == "cancel_validation":
+                await self._cancel_skill_validation(did)
+
+        self.push_screen(modal, _on_review_decided)
+
+    async def _reject_skill_draft(self, draft_id: str) -> None:
+        """拒绝待审草稿（仅 pending，0 模型调用）并刷新卡片。"""
+        res = await self.service.reject_skill_draft(draft_id)
+        if res.ok:
+            card = self.chat_view.skill_suggestion_cards.get(draft_id)
+            if card is not None and card.is_mounted:
+                card.mark_resolved("已选择不学习，原技能保持不变。")
+            self.chat_view.add_notice("技能建议已拒绝", res.message, kind="info")
+        else:
+            self.chat_view.add_notice("无法拒绝技能草稿", res.message, kind="error")
+
+    async def _resume_skill_draft(self, draft_id: str) -> None:
+        """触发或继续指定已审批草稿的隔离验证。"""
+        res = await self.service.resume_skill_draft(draft_id)
+        if not res.ok:
+            self.chat_view.add_notice("无法启动技能验证", res.message, kind="error")
+
+    async def _cancel_skill_validation(self, draft_id: str) -> None:
+        """取消正在排队或运行中的技能验证任务。"""
+        res = await self.service.cancel_skill_validation(draft_id)
+        if not res.ok:
+            self.chat_view.add_notice("取消验证失败", res.message, kind="warning")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """处理主界面的通用按钮点击事件。
@@ -565,6 +661,34 @@ class WeyraTUIApp(App[None]):
                     no_color=self.ui_state.no_color,
                 )
                 self.push_screen(modal)
+        elif event.button.has_class("skill-review-open"):
+            card = next(
+                (c for c in self.chat_view.skill_suggestion_cards.values() if c.open_button is event.button),
+                None,
+            )
+            if card and card.draft_id:
+                self.run_worker(self._open_skill_review_modal(card.draft_id))
+        elif event.button.has_class("skill-review-defer"):
+            card = next(
+                (c for c in self.chat_view.skill_suggestion_cards.values() if c.defer_button is event.button),
+                None,
+            )
+            if card:
+                card.mark_deferred()
+        elif event.button.has_class("skill-validation-cancel"):
+            vcard = next(
+                (c for c in self.chat_view.skill_validation_cards.values() if c.cancel_button is event.button),
+                None,
+            )
+            if vcard and vcard.draft_id:
+                self.run_worker(self._cancel_skill_validation(vcard.draft_id))
+        elif event.button.has_class("skill-validation-resume"):
+            vcard = next(
+                (c for c in self.chat_view.skill_validation_cards.values() if c.resume_button is event.button),
+                None,
+            )
+            if vcard and vcard.draft_id:
+                self.run_worker(self._resume_skill_draft(vcard.draft_id))
 
     def on_chat_view_pin_changed(self, event: ChatView.PinChanged) -> None:
         """响应消息流视图滚动钉住状态改变事件。

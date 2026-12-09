@@ -92,7 +92,13 @@ class StatusBar(Static):
         if state.no_color:
             left_2 = Text(f"[{label}] 权限: {state.permission_mode}")
             if state.is_evolving:
-                left_2.append(" · 技能维护")
+                left_2.append(" · 演化")
+            if state.skill_validation_running:
+                left_2.append(" · 验证中")
+            elif state.skill_validation_queued:
+                left_2.append(" · 待验证")
+            if state.pending_skill_count > 0:
+                left_2.append(f" · 待审技能: {state.pending_skill_count}")
             right_2 = Text(f"Tokens: {tokens} · 调用: {state.calls} · 费用: {cost}")
         else:
             left_2 = Text.from_markup(
@@ -101,6 +107,16 @@ class StatusBar(Static):
             )
             if state.is_evolving:
                 left_2.append_text(Text.from_markup(" [dim #64748b]·[/] [bold #38bdf8]🧬 演化[/]"))
+            if state.skill_validation_running:
+                left_2.append_text(Text.from_markup(" [dim #64748b]·[/] [bold #c084fc]🧪 验证中[/]"))
+            elif state.skill_validation_queued:
+                left_2.append_text(Text.from_markup(" [dim #64748b]·[/] [bold #fbbf24]⏳ 待验证[/]"))
+            if state.pending_skill_count > 0:
+                left_2.append_text(
+                    Text.from_markup(
+                        f" [dim #64748b]·[/] [bold #34d399]💡 待审技能: {state.pending_skill_count}[/]"
+                    )
+                )
             right_2 = Text.from_markup(
                 f"[dim #64748b]Tokens:[/] [bold #38bdf8]{tokens}[/] "
                 f"[dim #64748b]·[/] [dim #64748b]调用:[/] [bold #34d399]{state.calls}[/] "

@@ -304,3 +304,153 @@ ModalScreen {
     background: $cyan_soft;
     color: #0b0f19;
 }
+
+SkillSuggestionCard, SkillValidationCard {
+    height: auto;
+    width: 100%;
+    margin: 0 0 1 0;
+    padding: 1 2;
+    background: $bg_panel;
+    border: round $border_dark;
+    border-left: thick $mint;
+}
+
+SkillValidationCard.queued {
+    border-left: thick $amber_gold;
+}
+
+SkillValidationCard.running {
+    border-left: thick $purple_glow;
+}
+
+SkillValidationCard.updated {
+    border-left: thick $neon_emerald;
+}
+
+SkillValidationCard.deferred {
+    border-left: thick $amber_gold;
+}
+
+SkillValidationCard.failed {
+    border-left: thick $rose_red;
+}
+
+.skill-card-header {
+    height: auto;
+    margin-bottom: 1;
+}
+
+.skill-card-body {
+    height: auto;
+    margin-bottom: 1;
+}
+
+.skill-card-actions {
+    height: auto;
+    min-height: 3;
+    align: left middle;
+}
+
+.skill-card-actions Button {
+    margin-right: 1;
+    min-width: 12;
+}
+
+.skill-evidence-collapsible {
+    height: auto;
+    margin: 0 0 1 0;
+    border: solid $border_dark;
+    background: $bg_input;
+}
+
+#skill-review-dialog {
+    width: 106;
+    max-width: 96%;
+    height: 92%;
+    max-height: 94%;
+}
+
+#skill-review-scroll {
+    height: 1fr;
+    max-height: 100%;
+    padding: 0 1;
+}
+
+#skill-review-why, #skill-review-diff, #skill-review-scope {
+    margin-bottom: 1;
+    padding: 0 1;
+    background: $bg_input;
+    border-left: solid $border_dark;
+}
+
+#acceptance-section, #reconstruction-section {
+    height: auto;
+    margin-bottom: 1;
+    padding: 1;
+    background: $bg_input;
+    border: solid $border_dark;
+}
+
+#acceptance-mode-set {
+    height: auto;
+    margin: 0 0 1 0;
+    background: transparent;
+    border: none;
+}
+
+#acceptance-section TextArea, #reconstruction-section TextArea {
+    height: 5;
+    min-height: 3;
+    max-height: 8;
+    margin: 0 0 1 0;
+    background: $bg_panel;
+}
+
+.reconstruct-file-row {
+    height: auto;
+    margin-bottom: 1;
+    padding: 1;
+    border: solid $border_dark;
+    background: $bg_panel;
+}
+
+.reconstruct-file-header {
+    height: auto;
+    margin-bottom: 1;
+    width: 100%;
+}
+
+.reconstruct-file-path {
+    width: 1fr;
+    margin-right: 1;
+}
+
+.reconstruct-file-writable {
+    width: auto;
+    margin-right: 1;
+}
+
+.btn-remove-reconstruct-file {
+    width: auto;
+    min-width: 10;
+}
+
+#skill-review-error {
+    height: auto;
+    color: $rose_red;
+    margin-top: 1;
+}
+
+#skill-viewer-dialog {
+    width: 104;
+    max-width: 96%;
+    max-height: 92%;
+}
+
+#pending-drafts-title, #skills-catalog-title {
+    margin-top: 1;
+}
+
+#draft-action-buttons {
+    margin-bottom: 1;
+}

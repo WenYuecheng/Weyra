@@ -8,6 +8,7 @@ from .chat_view import ChatView
 from .editor import EditorArea, PromptEditor
 from .footer import FooterBar
 from .message import AssistantMessageWidget, SystemNoticeWidget, UserMessageWidget
+from .skill_review_card import SkillSuggestionCard, SkillValidationCard
 from .status_bar import StatusBar
 from .thinking_card import ThinkingCardWidget
 from .tool_card import ToolCardWidget
@@ -18,6 +19,8 @@ __all__ = [
     "EditorArea",
     "FooterBar",
     "PromptEditor",
+    "SkillSuggestionCard",
+    "SkillValidationCard",
     "StatusBar",
     "SystemNoticeWidget",
     "ThinkingCardWidget",

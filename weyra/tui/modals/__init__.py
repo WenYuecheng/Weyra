@@ -9,6 +9,7 @@ from .help import HelpModal
 from .model_picker import ModelPickerModal
 from .output_viewer import OutputViewerModal
 from .session_picker import SessionPickerModal
+from .skill_review import SkillReviewModal
 from .skill_viewer import SkillViewerModal
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "ModelPickerModal",
     "OutputViewerModal",
     "SessionPickerModal",
+    "SkillReviewModal",
     "SkillViewerModal",
 ]

@@ -44,9 +44,12 @@ import uuid
 
 from .frontmatter import atomic, file_lock, parse_markdown, rank, reject_symlinks, sha, tokens
 from .memory import memory_content_allowed
+from .presentation import generate_unified_diff, strip_ansi
 from .runtime_state import BudgetExceeded
 from .skill_judge import (
     EXECUTOR_VERSION,
+    MAX_CRITERION_TEXT,
+    MAX_JUDGE_CRITERIA,
     SCORING_VERSION,
     EvolutionMode,
     SkillValidationGate,
@@ -55,9 +58,11 @@ from .skill_judge import (
     verify_validation_report,
 )
 from .skill_replay import (
+    MAX_FILES,
     ReplayDraftStore,
     _hash as _replay_hash,
     build_replay_draft,
+    contains_secret,
     replay_audit_window,
 )
 from .skilldiff_vendor.items import split_document, split_items
@@ -70,6 +75,121 @@ from .skills import SkillResolution, SkillSnapshot, extract_focus_items, is_skil
 
 MAX_REJECTED_EDITS = 20
 _VALID_OPS = frozenset({"append", "insert_after", "replace", "delete"})
+_VALID_SUGGESTED_ACCEPTANCE_KINDS = frozenset({
+    "criteria",
+    "rubric",
+    "expected_artifacts",
+    "expected_semantic_artifacts",
+})
+_MAX_SUGGESTED_RUBRIC_CHARS = 2000
+_MAX_SUGGESTED_ARTIFACT_CHARS = 16 * 1024
+
+
+def _safe_suggested_artifact_path(relative: str) -> bool:
+    """Validate that a suggested output artifact path is a safe relative path without secrets."""
+    if not isinstance(relative, str) or not relative or len(relative) > 200:
+        return False
+    if any(ch in relative for ch in "\x00\\:"):
+        return False
+    from pathlib import PurePosixPath
+
+    path = PurePosixPath(relative)
+    if (
+        not path.parts
+        or path.is_absolute()
+        or path.as_posix() != relative
+        or not {"..", ".weyra", ".git"}.isdisjoint(path.parts)
+        or any(part.startswith(".env") for part in path.parts)
+        or (len(path.parts) == 1 and path.name in {"AGENTS.md", "WEYRA.md"})
+        or contains_secret(relative)
+    ):
+        return False
+    return True
+
+
+def parse_suggested_acceptance(proposal: dict | None) -> tuple[dict | None, str | None]:
+    """Parse and sanitize optional untrusted `suggested_acceptance` from an optimizer proposal.
+
+    Malformed or unsafe suggestions are ignored with a non-fatal warning so valid skill patches
+    are never discarded, and historical proposals without this field remain fully compatible.
+
+    Args:
+        proposal: Optimizer JSON proposal mapping.
+
+    Returns:
+        tuple[dict | None, str | None]: `(normalized_suggestion, warning_message)`.
+    """
+    if not isinstance(proposal, dict) or "suggested_acceptance" not in proposal:
+        return None, None
+    raw = proposal.get("suggested_acceptance")
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, "AI 建议验收条件格式无效，请手动填写。"
+    kind = raw.get("kind", raw.get("type"))
+    if kind not in _VALID_SUGGESTED_ACCEPTANCE_KINDS:
+        return None, "AI 建议验收方式不受支持，请手动选择并填写。"
+
+    if kind == "criteria":
+        items = raw.get("criteria")
+        if not isinstance(items, list) or not items:
+            return None, "AI 建议的自然语言检查条件为空或格式无效，请手动填写。"
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in items:
+            if not isinstance(entry, str):
+                return None, "AI 建议的自然语言检查条件包含非文本项，请手动填写。"
+            text = strip_ansi(entry).strip()
+            if not text or len(text) > MAX_CRITERION_TEXT:
+                return None, "AI 建议的检查条件为空或超出长度限制，请手动填写。"
+            if contains_secret(text):
+                return None, "AI 建议的检查条件包含敏感信息，已忽略，请手动填写。"
+            if text not in seen:
+                seen.add(text)
+                cleaned.append(text)
+        if not cleaned or len(cleaned) > MAX_JUDGE_CRITERIA:
+            return None, f"AI 建议的检查条件数量需在 1～{MAX_JUDGE_CRITERIA} 条之间，请手动填写。"
+        return {"kind": "criteria", "criteria": cleaned}, None
+
+    if kind == "rubric":
+        rubric = raw.get("rubric")
+        if not isinstance(rubric, str):
+            return None, "AI 建议的综合验收要求格式无效，请手动填写。"
+        text = strip_ansi(rubric).strip()
+        if not text or len(text) > _MAX_SUGGESTED_RUBRIC_CHARS:
+            return None, "AI 建议的综合验收要求为空或过长，请手动填写。"
+        if contains_secret(text):
+            return None, "AI 建议的综合验收要求包含敏感信息，已忽略，请手动填写。"
+        return {"kind": "rubric", "rubric": text}, None
+
+    if kind == "expected_artifacts":
+        artifacts = raw.get("expected_artifacts")
+        if not isinstance(artifacts, dict) or not artifacts or len(artifacts) > MAX_FILES:
+            return None, "AI 建议的固定文件答案格式无效，请手动填写。"
+        cleaned_map: dict[str, str] = {}
+        for rel, content in artifacts.items():
+            if not _safe_suggested_artifact_path(rel) or not isinstance(content, str):
+                return None, "AI 建议的固定文件答案路径或内容无效，请手动填写。"
+            if "\x00" in content or len(content) > _MAX_SUGGESTED_ARTIFACT_CHARS or contains_secret(content):
+                return None, "AI 建议的固定文件答案超出安全限制，已忽略，请手动填写。"
+            cleaned_map[rel] = strip_ansi(content)
+        return {"kind": "expected_artifacts", "expected_artifacts": cleaned_map}, None
+
+    semantic = raw.get("expected_semantic_artifacts")
+    if not isinstance(semantic, dict) or not semantic or len(semantic) > MAX_FILES:
+        return None, "AI 建议的 JSON 字段断言格式无效，请手动填写。"
+    cleaned_sem: dict[str, object] = {}
+    for rel, spec in semantic.items():
+        if not _safe_suggested_artifact_path(rel) or not isinstance(spec, dict) or not spec:
+            return None, "AI 建议的 JSON 字段断言路径或结构无效，请手动填写。"
+        try:
+            serialized = json.dumps(spec, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            return None, "AI 建议的 JSON 字段断言不可序列化，请手动填写。"
+        if len(serialized) > _MAX_SUGGESTED_ARTIFACT_CHARS or contains_secret(serialized):
+            return None, "AI 建议的 JSON 字段断言超出安全限制，已忽略，请手动填写。"
+        cleaned_sem[rel] = json.loads(serialized)
+    return {"kind": "expected_semantic_artifacts", "expected_semantic_artifacts": cleaned_sem}, None
 
 
 class _DeferredPublicationError(ValueError):
@@ -2132,3 +2252,204 @@ class EvolutionStore:
                 mode=mode,
             )
         return scores
+
+    def _draft_audit_key(self, draft: dict) -> str:
+        """Derive the provenance audit folder key for a replay draft without mutating state."""
+        prepared = draft.get("prepared_candidate")
+        if isinstance(prepared, dict):
+            name = str(prepared.get("name") or draft.get("skill_id") or "_maintenance")
+            baseline_id = prepared.get("baseline_identity")
+            if isinstance(baseline_id, dict) and isinstance(baseline_id.get("path"), str):
+                return sha(baseline_id["path"] + "\0" + name)
+            return self._key(name)
+        return self._key(str(draft.get("skill_id") or "_maintenance"))
+
+    def is_draft_published(self, draft: dict) -> bool:
+        """Return True iff the draft's prepared candidate has already been atomically published."""
+        prepared = draft.get("prepared_candidate")
+        if not isinstance(prepared, dict):
+            return False
+        event_id = prepared.get("event_id")
+        cand_hash = prepared.get("candidate_bytes_hash")
+        if not isinstance(event_id, str) or not event_id or not isinstance(cand_hash, str):
+            return False
+        key = self._draft_audit_key(draft)
+        records = self._history_for(key)
+        return any(
+            event.get("event_id") == event_id
+            and event.get("status") == "updated"
+            and event.get("content_hash") == cand_hash
+            for event in reversed(records)
+        )
+
+    def latest_draft_outcome(self, draft: dict) -> dict | None:
+        """Read the latest persisted resume/publication audit outcome for a replay draft."""
+        prepared = draft.get("prepared_candidate")
+        if not isinstance(prepared, dict):
+            return None
+        event_id = prepared.get("event_id")
+        if not isinstance(event_id, str) or not event_id:
+            return None
+        draft_id = str(draft.get("id") or "")
+        key = self._draft_audit_key(draft)
+        records = self._history_for(key)
+        for event in reversed(records):
+            if event.get("event_id") != event_id:
+                continue
+            status = event.get("status")
+            if status == "updated":
+                return dict(event)
+            if (
+                event.get("replay_draft_id") == draft_id
+                and status in {"rejected", "deferred", "conflict", "interrupted"}
+                and event.get("reason") != "current_replay_not_approved"
+            ):
+                return dict(event)
+        return None
+
+    def inspect_draft(self, draft_id: str) -> dict:
+        """Read-only verified inspection of a replay draft, its proposal, baseline drift, and diff.
+
+        Reuses the same `proposals/` and `candidates/` path containment, symlink rejection, and
+        SHA-256 hash checks enforced by `resume_draft()`, never trusting caller-supplied paths.
+
+        Args:
+            draft_id: Replay draft identifier in `ReplayDraftStore`.
+
+        Returns:
+            dict: Verified read-only inspection payload including `review_snapshot`, `diff`,
+            `suggested_acceptance`, `baseline_drifted`, `published`, and `latest_outcome`.
+        """
+        draft = self.drafts.get(draft_id)
+        review = draft.get("review") or {}
+        review_status = str(review.get("status") or "pending")
+        prepared = draft.get("prepared_candidate")
+        prepared = prepared if isinstance(prepared, dict) else None
+        skill_id = str((prepared or {}).get("name") or draft.get("skill_id") or "")
+        action = str((prepared or {}).get("action") or "apply")
+        is_create = bool((prepared or {}).get("is_create")) or action == "create"
+        evolution_mode = str((prepared or {}).get("evolution_mode") or "maintenance")
+        published = self.is_draft_published(draft)
+        latest_outcome = self.latest_draft_outcome(draft)
+
+        proposal: dict = {}
+        proposal_error: str | None = None
+        suggested_acceptance: dict | None = None
+        suggestion_warning: str | None = None
+        reasoning = strip_ansi(str((prepared or {}).get("reason") or "")).strip()
+
+        if prepared is not None:
+            event_id = str(prepared.get("event_id") or "")
+            prop_ref = prepared.get("proposal_ref")
+            prop_hash = prepared.get("proposal_hash")
+            if isinstance(prop_ref, str) and prop_ref:
+                try:
+                    prop_path = Path(prop_ref)
+                    if prop_path.parent != self.root / "proposals" or prop_path.suffix != ".json":
+                        raise ValueError("Prepared proposal reference is invalid")
+                    reject_symlinks(prop_path)
+                    prop_raw = prop_path.read_text(encoding="utf-8")
+                    if prop_hash is not None and sha(prop_raw) != prop_hash:
+                        raise ValueError("Prepared proposal hash mismatch")
+                    prop_doc = json.loads(prop_raw)
+                    if event_id and prop_doc.get("event_id") != event_id:
+                        raise ValueError("Prepared proposal belongs to a different event")
+                    raw_proposal = prop_doc.get("proposal")
+                    if isinstance(raw_proposal, dict):
+                        proposal = raw_proposal
+                        if not reasoning and isinstance(proposal.get("reasoning"), str):
+                            reasoning = strip_ansi(proposal["reasoning"]).strip()
+                        suggested_acceptance, suggestion_warning = parse_suggested_acceptance(proposal)
+                except (OSError, ValueError, TypeError) as err:
+                    proposal_error = str(err)
+
+        catalog = self.skills.capture_catalog()
+        baseline_drifted = False
+        candidate_error: str | None = None
+        diff_text: str | None = None
+        candidate_body: str | None = None
+        candidate_description = ""
+        candidate_when_to_use = ""
+        candidate_version = ""
+        baseline_version = ""
+        metadata_changes: list[str] = []
+
+        if prepared is not None:
+            if is_create:
+                baseline_drifted = (not published) and (skill_id in catalog)
+                baseline = self._null_baseline(skill_id) if is_skill_name(skill_id) else None
+            else:
+                live = catalog.get(skill_id)
+                baseline = live
+                if not published:
+                    baseline_drifted = live is None or live.identity() != prepared.get("baseline_identity")
+                if live is not None:
+                    baseline_version = live.version
+
+            if not published and not baseline_drifted and baseline is not None:
+                try:
+                    candidate = self._load_staged_candidate(baseline, prepared)
+                    candidate_body = strip_ansi(candidate.body)
+                    candidate_description = strip_ansi(candidate.description)
+                    candidate_when_to_use = strip_ansi(candidate.when_to_use)
+                    candidate_version = candidate.version
+                    if not is_create:
+                        old_for_diff = strip_ansi(baseline.body)
+                        new_for_diff = candidate_body
+                        if old_for_diff and not old_for_diff.endswith("\n"):
+                            old_for_diff += "\n"
+                        if new_for_diff and not new_for_diff.endswith("\n"):
+                            new_for_diff += "\n"
+                        diff_text = generate_unified_diff(
+                            f"{skill_id}/SKILL.md",
+                            old_for_diff,
+                            new_for_diff,
+                        )
+                        if candidate.description != baseline.description:
+                            metadata_changes.append(
+                                f"描述变更：{strip_ansi(baseline.description)} → {candidate_description}"
+                            )
+                        if candidate.when_to_use != baseline.when_to_use:
+                            metadata_changes.append(
+                                f"适用场景变更：{strip_ansi(baseline.when_to_use)} → {candidate_when_to_use}"
+                            )
+                except (OSError, ValueError, TypeError) as err:
+                    candidate_error = str(err)
+
+        review_snapshot = {
+            "draft_id": draft_id,
+            "review_status": review_status,
+            "candidate_bytes_hash": (prepared or {}).get("candidate_bytes_hash"),
+            "proposal_hash": (prepared or {}).get("proposal_hash"),
+            "baseline_identity": (prepared or {}).get("baseline_identity"),
+        }
+
+        return {
+            "draft": draft,
+            "draft_id": draft_id,
+            "skill_id": skill_id,
+            "review_status": review_status,
+            "action": action,
+            "is_create": is_create,
+            "evolution_mode": evolution_mode,
+            "replayable": bool(draft.get("replayable")),
+            "replay_reason": strip_ansi(str(draft.get("reason") or "")),
+            "feedback_summary": strip_ansi(str(draft.get("feedback_summary") or "")),
+            "reasoning": reasoning,
+            "published": published,
+            "latest_outcome": latest_outcome,
+            "baseline_drifted": baseline_drifted,
+            "baseline_version": baseline_version,
+            "candidate_version": candidate_version,
+            "diff": diff_text,
+            "metadata_changes": metadata_changes,
+            "candidate_body": candidate_body,
+            "candidate_description": candidate_description,
+            "candidate_when_to_use": candidate_when_to_use,
+            "suggested_acceptance": suggested_acceptance,
+            "suggestion_warning": suggestion_warning,
+            "proposal_error": proposal_error,
+            "candidate_error": candidate_error,
+            "review_snapshot": review_snapshot,
+            "has_prepared_candidate": prepared is not None,
+        }

@@ -440,13 +440,25 @@ class ReplayDraftStore:
         path, created, _ = self.save_or_reuse(draft)
         return path, created
 
-    def set_status(self, draft_id: str, status: str) -> dict:
+    def set_status(
+        self,
+        draft_id: str,
+        status: str,
+        *,
+        expected_status: str | None = None,
+    ) -> dict:
         """Transition a draft to archived or rejected so it exits active pending counts."""
         if status not in {"archived", "rejected"}:
             raise ValueError("Draft status transition must be archived or rejected")
         path = self._path(draft_id)
         with file_lock(self.root / ".drafts.lock"):
             draft = json.loads(path.read_text(encoding="utf-8"))
+            current_status = (draft.get("review") or {}).get("status")
+            if expected_status is not None and current_status != expected_status:
+                raise ValueError(
+                    f"invalid_state: Draft {draft_id} status is {current_status!r}, "
+                    f"expected {expected_status!r}"
+                )
             draft["review"] = {**(draft.get("review") or {}), "status": status}
             atomic(path, json.dumps(draft, ensure_ascii=False, indent=2, sort_keys=True))
             return draft
@@ -490,6 +502,8 @@ class ReplayDraftStore:
         criteria: list[str] | None = None,
         deterministic_only: bool | None = None,
         reconstruction: dict | None = None,
+        expected_snapshot: dict | None = None,
+        live_baseline_check: Callable[[dict], None] | None = None,
     ) -> dict:
         """Approve a replay draft with explicit verified assertions and register it idempotently."""
         from weyra.skill_judge import (
@@ -508,6 +522,20 @@ class ReplayDraftStore:
         with self.approval_lock(mpath):
             draft = json.loads(draft_path.read_text(encoding="utf-8"))
             status = (draft.get("review") or {}).get("status")
+            if expected_snapshot is not None:
+                prepared = draft.get("prepared_candidate") or {}
+                if (
+                    expected_snapshot.get("draft_id") != draft.get("id")
+                    or expected_snapshot.get("review_status") != status
+                    or expected_snapshot.get("candidate_bytes_hash") != prepared.get("candidate_bytes_hash")
+                    or expected_snapshot.get("proposal_hash") != prepared.get("proposal_hash")
+                    or expected_snapshot.get("baseline_identity") != prepared.get("baseline_identity")
+                ):
+                    raise ValueError(
+                        "stale_draft: Draft, candidate, or baseline changed since review opened"
+                    )
+            if live_baseline_check is not None:
+                live_baseline_check(draft)
             if status not in {"pending", "approved"}:
                 raise ValueError("Only pending or previously approved drafts can be approved")
             if draft.get("prepared_candidate") and role == "protected":
@@ -707,6 +735,251 @@ def build_resume_context(
     return budget, ctx
 
 
+def has_valid_skill_judge_route(runtime) -> bool:
+    """Return True iff `runtime` satisfies `SkillJudge.__init__` route constraints."""
+    if runtime is None:
+        return False
+    routes = getattr(runtime, "routes", {})
+    model = routes.get("skill_judge") if isinstance(routes, dict) else None
+    if model is None or not getattr(model, "model_id", None):
+        return False
+    if "skill_judge" in getattr(runtime, "inherited_purposes", set()):
+        return False
+    if getattr(runtime, "fallbacks", {}).get("skill_judge"):
+        return False
+    return callable(getattr(runtime, "complete", None))
+
+
+def check_judge_requirements(
+    manifest_path: Path | str | None,
+    candidate_case: dict | None = None,
+    *,
+    runtime=None,
+) -> dict:
+    """Check judge route requirements using exact `SkillValidationGate.__init__` semantics.
+
+    Includes manifest global default `rubric` and all non-`test` cases (including archived cases),
+    matching `SkillValidationGate.__init__` verbatim so UI/Service preflight never diverges from
+    gate initialization.
+    """
+    from weyra.skill_judge import _is_deterministic_case, _manifest_cases
+
+    manifest: dict = {"cases": []}
+    if manifest_path is not None:
+        mpath = Path(manifest_path)
+        reject_symlinks(mpath)
+        if mpath.exists():
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    default_rubric = str(manifest.get("rubric", "")).strip()
+    existing_cases = _manifest_cases(manifest, require_scoped=True)
+    if default_rubric:
+        existing_cases = [{"rubric": default_rubric, **case} for case in existing_cases]
+
+    manifest_needs_judge = any(
+        case.get("split") != "test" and not _is_deterministic_case(case)
+        for case in existing_cases
+    )
+    new_case_needs_judge = False
+    if candidate_case is not None:
+        effective_candidate = (
+            {"rubric": default_rubric, **candidate_case} if default_rubric else dict(candidate_case)
+        )
+        new_case_needs_judge = not _is_deterministic_case(effective_candidate)
+
+    has_judge = has_valid_skill_judge_route(runtime)
+    requires_judge = manifest_needs_judge or new_case_needs_judge
+    return {
+        "manifest_needs_judge": manifest_needs_judge,
+        "new_case_needs_judge": new_case_needs_judge,
+        "requires_judge": requires_judge,
+        "has_skill_judge": has_judge,
+        "missing_judge": requires_judge and not has_judge,
+        "default_rubric": default_rubric,
+    }
+
+
+def preview_validation_scope(
+    project: Path | str,
+    draft: dict,
+    manifest_path: Path | str | None,
+    *,
+    runtime,
+    gate_metric: str = "hard",
+    mixed_weight: float = 0.5,
+    token_limit: int = 20000,
+) -> dict:
+    """Compute a read-only preview of expected validation scope reusing `SkillValidationGate` rules."""
+    from weyra.runtime_state import Budget
+    from weyra.skill_judge import SkillValidationGate, _manifest_cases, _task_fingerprint
+
+    prepared = draft.get("prepared_candidate") if isinstance(draft.get("prepared_candidate"), dict) else {}
+    skill_id = str(prepared.get("name") or draft.get("skill_id") or "")
+    evolution_mode = str(prepared.get("evolution_mode") or "maintenance")
+    draft_id = str(draft.get("id") or "")
+    approved_case_id = str((draft.get("review") or {}).get("approved_case_id") or draft_id)
+
+    base: dict = {
+        "current_repair_count": 1,
+        "historical_development_count": 0,
+        "independent_validation_count": 0,
+        "independent_affected_count": 0,
+        "independent_protected_count": 0,
+        "evolution_mode": evolution_mode,
+        "token_limit": token_limit,
+        "manifest_needs_judge": False,
+        "has_skill_judge": has_valid_skill_judge_route(runtime),
+        "blocked_reason": "",
+        "is_estimate": True,
+    }
+    if manifest_path is None:
+        base["blocked_reason"] = "missing_validation_manifest"
+        return base
+
+    mpath = Path(manifest_path)
+    reject_symlinks(mpath)
+    if not mpath.exists():
+        return base
+
+    try:
+        judge_info = check_judge_requirements(mpath, None, runtime=runtime)
+    except (OSError, ValueError, TypeError) as err:
+        base["blocked_reason"] = str(err)
+        return base
+
+    base["manifest_needs_judge"] = judge_info["manifest_needs_judge"]
+    base["has_skill_judge"] = judge_info["has_skill_judge"]
+
+    exclude_turn_id = prepared.get("exclude_turn_id") or draft.get("source_turn_id")
+    exclude_fp = prepared.get("exclude_task_fingerprint")
+    if "exclude_task_fingerprint" not in prepared and isinstance(draft.get("case"), dict):
+        exclude_fp = _task_fingerprint(draft["case"])
+
+    if judge_info["manifest_needs_judge"] and not judge_info["has_skill_judge"]:
+        base["blocked_reason"] = "missing_skill_judge_route"
+        try:
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            cases = _manifest_cases(manifest, require_scoped=True)
+            active_dev = [
+                c for c in cases
+                if c.get("archived") is not True
+                and c["split"] == "development"
+                and c["skill_id"] == skill_id
+                and c["id"] != approved_case_id
+            ]
+            active_val = [
+                c for c in cases
+                if c.get("archived") is not True
+                and c["split"] == "validation"
+                and c["skill_id"] == skill_id
+            ]
+            base["historical_development_count"] = len(active_dev)
+            base["independent_validation_count"] = len(active_val)
+            base["independent_affected_count"] = sum(1 for c in active_val if c.get("role") == "affected")
+            base["independent_protected_count"] = sum(1 for c in active_val if c.get("role") == "protected")
+        except (OSError, ValueError, TypeError):
+            pass
+        return base
+
+    try:
+        gate = SkillValidationGate(
+            runtime,
+            Budget(maintenance_limit=token_limit),
+            mpath,
+            gate_metric=gate_metric,
+            mixed_weight=mixed_weight,
+        )
+        manifest_window = gate.freeze_manifest()
+        if manifest_window.reason:
+            base["blocked_reason"] = manifest_window.reason
+            return base
+        val_plan = gate.resolve_plan(
+            skill_id,
+            splits=("validation",),
+            window=manifest_window,
+            exclude_turn_id=exclude_turn_id,
+            exclude_task_fingerprint=exclude_fp,
+            allow_empty=(evolution_mode == "maintenance"),
+            require_affected=(evolution_mode == "optimization"),
+        )
+        dev_plan = gate.resolve_plan(
+            skill_id,
+            splits=("development",),
+            window=manifest_window,
+            allow_empty=True,
+        )
+        hist_dev = [c for c in dev_plan.cases if c.get("id") != approved_case_id]
+        base["historical_development_count"] = len(hist_dev)
+        base["independent_validation_count"] = len(val_plan.cases)
+        base["independent_affected_count"] = sum(1 for c in val_plan.cases if c.get("role") == "affected")
+        base["independent_protected_count"] = sum(1 for c in val_plan.cases if c.get("role") == "protected")
+        base["blocked_reason"] = val_plan.reason or dev_plan.reason or ""
+    except (OSError, ValueError, TypeError) as err:
+        base["blocked_reason"] = str(err)
+    return base
+
+
+async def resume_replay_draft(
+    project: Path | str,
+    draft_id: str,
+    manifest_path: Path | str,
+    *,
+    runtime,
+    permission_mode: str,
+    owns_runtime: bool = False,
+    token_limit: int = 20000,
+    gate_metric: str = "hard",
+    mixed_weight: float = 0.5,
+) -> dict:
+    """Execute `EvolutionStore.resume_draft()` using isolated Session, Budget, and RunContext.
+
+    Shared by both CLI (`python -m weyra.skill_replay resume`) and `WeyraAppService`.
+    `permission_mode` must be passed explicitly (never implicitly escalated), and `runtime`
+    is closed only when `owns_runtime=True`. `SkillValidationGate` snapshots routes, fallbacks,
+    parameters, and context policy on initialization.
+    """
+    from weyra.session import SessionStore
+    from weyra.skill_evolution import EvolutionStore
+    from weyra.skill_judge import SkillValidationGate
+    from weyra.skills import SkillStore
+
+    project_root = Path(project).resolve()
+    mpath = Path(manifest_path)
+    reject_symlinks(mpath)
+    try:
+        session = SessionStore(project=project_root)
+        try:
+            budget, ctx = build_resume_context(
+                project_root,
+                session,
+                permission_mode,
+                draft_id,
+                token_limit=token_limit,
+            )
+            try:
+                gate = SkillValidationGate(
+                    runtime,
+                    budget,
+                    mpath,
+                    session=session,
+                    gate_metric=gate_metric,
+                    mixed_weight=mixed_weight,
+                )
+                store = EvolutionStore(SkillStore(project_root), session=session)
+                return await store.resume_draft(
+                    draft_id,
+                    gate,
+                    permission_mode=permission_mode,
+                    run_context=ctx,
+                )
+            finally:
+                await ctx.close()
+        finally:
+            session.close()
+    finally:
+        if owns_runtime and runtime is not None:
+            await runtime.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Host CLI for listing, approving, archiving, and resuming replay drafts (zero optimizer calls)."""
     parser = argparse.ArgumentParser(prog="python -m weyra.skill_replay", description=__doc__)
@@ -816,37 +1089,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "resume":
             from weyra.config import load_config
-            from weyra.session import SessionStore
-            from weyra.skill_evolution import EvolutionStore
-            from weyra.skill_judge import SkillValidationGate
-            from weyra.skills import SkillStore
 
             cfg = load_config(project)
             mpath = _resolve_manifest_path(project, args.manifest)
-
-            async def resume():
-                runtime = cfg.build_runtime()
-                try:
-                    session = SessionStore(project=project)
-                    try:
-                        budget, ctx = build_resume_context(project, session, args.permission_mode, args.draft_id)
-                        try:
-                            gate = SkillValidationGate(
-                                runtime, budget, mpath, session=session,
-                                gate_metric=cfg.skill_evolution.get("gate_metric", "hard"),
-                            )
-                            store = EvolutionStore(SkillStore(project), session=session)
-                            return await store.resume_draft(
-                                args.draft_id, gate, permission_mode=args.permission_mode, run_context=ctx,
-                            )
-                        finally:
-                            await ctx.close()
-                    finally:
-                        session.close()
-                finally:
-                    await runtime.close()
-
-            res = asyncio.run(resume())
+            res = asyncio.run(
+                resume_replay_draft(
+                    project,
+                    args.draft_id,
+                    mpath,
+                    runtime=cfg.build_runtime(),
+                    permission_mode=args.permission_mode,
+                    owns_runtime=True,
+                    gate_metric=cfg.skill_evolution.get("gate_metric", "hard"),
+                )
+            )
             res.pop("validation_report", None)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("status") == "updated" else 1

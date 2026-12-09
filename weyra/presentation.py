@@ -26,7 +26,7 @@ from __future__ import annotations
 import difflib
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 # 用于彻底清除终端 ANSI 转义字符与潜在危险控制码的正则表达式
 _ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -488,3 +488,210 @@ def project_raw_session_records(records: list[dict[str, Any]]) -> list[DisplayCa
                 )
 
     return cards
+
+
+SKILL_EVOLUTION_REASON_LABELS: dict[str, str] = {
+    "current_replay_not_approved": "等待确认学习标准",
+    "current_replay_baseline_already_passed": "旧技能已经满足该测试，暂未证明本次修改必要",
+    "development_replay_failed": "新技能未能修复本次问题",
+    "hard_failure_regression": "修改导致已有能力退化或出现硬约束问题",
+    "protected_regression": "未通过受保护能力检查",
+    "no_validation_gain": "独立验证未证明改进",
+    "baseline_drifted": "原技能已经变化，当前候选过期",
+    "validation_execution_error": "验证执行异常",
+    "validation_budget_exhausted": "验证预算耗尽，本次修改未发布",
+    "Maintenance budget exhausted": "验证预算耗尽，本次修改未发布",
+    "judge_compliance_inconsistent": "两次裁判判断不一致，暂缓发布",
+    "judge_preference_inconsistent": "两次裁判偏好不一致，暂缓发布",
+    "judge_response_invalid": "裁判模型输出格式无效，暂缓发布",
+    "missing_skill_judge_route": "缺少独立的 skill_judge 裁判路由，无法执行主观评测",
+    "approved_case_drifted": "已审批回归用例已变更或被归档，无法继续发布",
+    "validation_window_drifted": "验证期间独立验证集发生变化，本次暂缓发布",
+    "regression_window_drifted": "验证期间同技能回归集发生变化，本次暂缓发布",
+    "scoring_config_drifted": "评分配置或执行器版本已变化，当前候选过期",
+    "approval_not_finalized": "审批记录尚未完成落盘，请重新确认",
+    "pending_draft_limit_exceeded": "待审草稿数量已达上限，请先处理历史草稿",
+    "insufficient_attributed_evidence": "沙箱未能确认加载目标技能版本，归因校验未通过",
+    "invalid_protection_baseline": "受保护基线用例在旧技能下未通过，暂缓发布",
+    "invalid_execution_baseline": "基线执行存在硬约束失败，暂缓发布",
+    "invalid_required_repair_role": "当前修复题角色配置非法，无法用于修复验证",
+    "no_matching_validation_cases": "当前模式缺少匹配的独立验证题",
+    "no_affected_validation_cases": "优化模式缺少受影响的独立验证题",
+    "validation_manifest_revoked": "验证清单已被撤销",
+    "invalid_validation_manifest": "验证清单格式无效",
+    "missing_prepared_candidate": "缺少暂存的候选技能文件",
+    "Permission required": "当前权限模式不允许修改技能，请切换至 acceptEdits 模式",
+    "Permission denied": "当前权限模式不允许修改技能，请切换至 acceptEdits 模式",
+    "Resume cancelled": "本次技能验证已取消",
+    "updated": "技能更新成功",
+}
+
+_SKILL_REASON_PREFIX_LABELS: tuple[tuple[str, str], ...] = (
+    ("validation_development_overlap:", "当前任务与活跃独立验证题重叠，请先归档冲突验证题"),
+    ("test_development_overlap:", "当前任务与独立测试题重叠，无法登记"),
+    ("test_validation_overlap:", "验证清单存在测试集与验证集重叠"),
+    ("protected_validation_overlap:", "当前任务与受保护验证题重叠，无法自动跳过"),
+    ("validation_window_drifted:", "验证期间独立验证集发生变化"),
+    ("regression_window_drifted:", "验证期间同技能回归集发生变化"),
+)
+
+
+def format_skill_evolution_reason(reason: str | None, *, status: str = "") -> str:
+    """将技能演化与验证后端的状态码和原因映射为通俗中文提示（未识别原因原样保留）。
+
+    Args:
+        reason: 后端返回的原始 reason 字符串。
+        status: 后端返回的终态 status（如 "updated", "rejected", "deferred", "conflict"）。
+
+    Returns:
+        str: 已清理 ANSI 控制序列的中文用户可读说明。
+    """
+    if status == "updated":
+        return SKILL_EVOLUTION_REASON_LABELS["updated"]
+    raw = strip_ansi(str(reason or "")).strip()
+    if not raw:
+        if status == "rejected":
+            return "候选技能未通过验证门禁，原技能保持不变"
+        if status == "deferred":
+            return "本次验证暂缓，原技能保持不变"
+        if status == "conflict":
+            return "候选技能状态冲突，原技能保持不变"
+        if status == "interrupted":
+            return "本次技能验证已中断，原技能保持不变"
+        return "未知状态"
+    if raw in SKILL_EVOLUTION_REASON_LABELS:
+        return SKILL_EVOLUTION_REASON_LABELS[raw]
+    for prefix, label in _SKILL_REASON_PREFIX_LABELS:
+        if raw.startswith(prefix):
+            detail = raw[len(prefix):].strip()
+            return f"{label}（{detail}）" if detail else label
+    return raw
+
+
+def summarize_skill_validation_result(
+    result: dict[str, Any],
+    *,
+    required_repair_case_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """从 `EvolutionStore.resume_draft()` 结果提取安全、脱敏的前端验证展示摘要。
+
+    绝不暴露独立验证题标准答案、输入原文或裁判原始长文本，仅输出各阶段通过结论与逐题对照行。
+
+    Args:
+        result: `resume_draft()` 返回的完整结果字典（可含 `validation_report`）。
+        required_repair_case_ids: 当前修复题 ID 列表；为空时优先读取 `result["required_repair_case_ids"]`。
+
+    Returns:
+        dict[str, Any]: 供事件总线与 TUI 渲染消费的脱敏验证摘要字典。
+    """
+    status = str(result.get("status") or "deferred")
+    reason = strip_ansi(str(result.get("reason") or "")).strip()
+    report = result.get("validation_report")
+    report = report if isinstance(report, dict) else {}
+    req_ids = list(required_repair_case_ids or result.get("required_repair_case_ids") or ())
+    if not req_ids and isinstance(result.get("approved_case_id"), str):
+        req_ids = [result["approved_case_id"]]
+    req_set = set(req_ids)
+
+    dev_rows = report.get("development_per_case")
+    dev_rows = dev_rows if isinstance(dev_rows, list) else []
+    val_rows = report.get("per_case")
+    val_rows = val_rows if isinstance(val_rows, list) else []
+
+    case_rows: list[dict[str, Any]] = []
+    current_repair_rows: list[dict[str, Any]] = []
+    history_rows: list[dict[str, Any]] = []
+
+    for row in dev_rows:
+        if not isinstance(row, dict):
+            continue
+        cid = strip_ansi(str(row.get("id") or ""))
+        old_arm = row.get("old") if isinstance(row.get("old"), dict) else {}
+        cand_arm = row.get("candidate") if isinstance(row.get("candidate"), dict) else {}
+        is_repair = cid in req_set
+        entry = {
+            "id": cid,
+            "category": "当前修复" if is_repair else "历史回归",
+            "role": str(row.get("role") or "affected"),
+            "split": "development",
+            "old_passed": bool(old_arm.get("passed")) if "passed" in old_arm else None,
+            "candidate_passed": bool(cand_arm.get("passed")) if "passed" in cand_arm else None,
+            "old_hard_failures": int(old_arm.get("hard_failures", 0) or 0),
+            "candidate_hard_failures": int(cand_arm.get("hard_failures", 0) or 0),
+        }
+        case_rows.append(entry)
+        if is_repair:
+            current_repair_rows.append(entry)
+        else:
+            history_rows.append(entry)
+
+    validation_entries: list[dict[str, Any]] = []
+    for row in val_rows:
+        if not isinstance(row, dict):
+            continue
+        cid = strip_ansi(str(row.get("id") or ""))
+        role = str(row.get("role") or "affected")
+        old_arm = row.get("old") if isinstance(row.get("old"), dict) else {}
+        cand_arm = row.get("candidate") if isinstance(row.get("candidate"), dict) else {}
+        entry = {
+            "id": cid,
+            "category": "独立保护" if role == "protected" else "独立改进",
+            "role": role,
+            "split": "validation",
+            "old_passed": bool(old_arm.get("passed")) if "passed" in old_arm else None,
+            "candidate_passed": bool(cand_arm.get("passed")) if "passed" in cand_arm else None,
+            "old_hard_failures": int(old_arm.get("hard_failures", 0) or 0),
+            "candidate_hard_failures": int(cand_arm.get("hard_failures", 0) or 0),
+        }
+        case_rows.append(entry)
+        validation_entries.append(entry)
+
+    if current_repair_rows:
+        current_repair_passed: bool | None = all(
+            item["old_passed"] is False and item["candidate_passed"] is True
+            for item in current_repair_rows
+        )
+    else:
+        current_repair_passed = None
+
+    history_count = len(history_rows)
+    history_passed = sum(1 for item in history_rows if item["candidate_passed"] is True)
+    val_count = len(validation_entries)
+    val_passed = sum(1 for item in validation_entries if item["candidate_passed"] is True)
+    has_validation_cases = val_count > 0
+
+    if not has_validation_cases:
+        validation_summary_text = "无独立验证题"
+    elif status == "updated":
+        validation_summary_text = f"通过（{val_passed}/{val_count}）"
+    else:
+        validation_summary_text = f"候选通过 {val_passed}/{val_count}"
+
+    known_baseline_failures = [
+        strip_ansi(str(cid))
+        for cid in (report.get("known_baseline_failures") or ())
+        if isinstance(cid, str)
+    ]
+
+    return {
+        "draft_id": str(result.get("replay_draft_id") or ""),
+        "name": strip_ansi(str(result.get("name") or "")),
+        "status": status,
+        "reason": reason,
+        "user_message": format_skill_evolution_reason(reason, status=status),
+        "version": str(result.get("version") or "") if result.get("version") else None,
+        "base_version": str((result.get("target") or {}).get("version") or "")
+        if isinstance(result.get("target"), dict) and (result.get("target") or {}).get("version")
+        else None,
+        "evolution_mode": str(result.get("evolution_mode") or report.get("evolution_mode") or "maintenance"),
+        "judge_mode": str(report.get("judge_mode") or ""),
+        "current_repair_passed": current_repair_passed,
+        "history_regression_count": history_count,
+        "history_regression_passed": history_passed,
+        "has_validation_cases": has_validation_cases,
+        "validation_count": val_count,
+        "validation_passed": val_passed,
+        "validation_summary_text": validation_summary_text,
+        "known_baseline_failures": known_baseline_failures,
+        "case_rows": case_rows,
+    }
