@@ -1,6 +1,6 @@
 # Weyra 技能演进技术报告与评测
 
-**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **运行机制更新** 2026-12-07
+**重构对照快照** [`50f11f0`](https://github.com/WenYuecheng/Weyra/commit/50f11f06c19c1117d9cb7db56a95b253f19d943a) · **运行机制更新** 2026-12-08
 
 分支摘要、项目记忆与当前工程回归见[项目演进与更新报告](project-evolution.md)。
 
@@ -22,6 +22,7 @@ Weyra 在后台从用户反馈生成有界的技能补丁，并按 `maintenance`
 | 12 月 4 日 · 技能级回归验证、回放绑定与容量治理 | 升级为按 `skill_id`/`role`/`split` 精确选题与冻结窗口、分离归因/业务正确性/安全断言、支持具名布尔主观合规裁判与发布锁内统一复核；前台反馈改为仅暂存候选与待审草稿，经 `python -m weyra.skill_replay` 审批后手动复跑并核验本轮实际修复；关闭程序化旧式回调与无窗口发布入口；补齐每技能 2 开发 / 4 验证 / 10 草稿（项目 100 草稿）容量上限与 SkillLearnBench 遥测/故障分类。 | [验证门禁](../weyra/skill_judge.py) · [回放与 CLI](../weyra/skill_replay.py) · [离线公开适配](../benchmarks/skills_eval/public_adapters.py) |
 | 12 月 6 日 · 人工重建反馈用例 | 采集不完整时保留带来源的脱敏草稿。维护者补充固定输入和断言，再复跑原候选。验证窗口检查同技能的历史开发输入，发布锁内再次复核。 | [交互回放与审批](#会话回放审批复跑与容量治理) · [上游源码归属](../THIRD_PARTY_NOTICES.md#alibaba-skill-up-observer-source-and-evaluation-interfaces) |
 | 12 月 7 日 · 双路径演进（运行时维护与优化分流） | 参考 SkillHone 双路径分工与 Alibaba `skill-up` 回归维护语义，将技能演进分为 `maintenance`（运行时故障驱动，默认）与 `optimization`（固定独立验证集严格增益，复用 SkillOpt `evaluate_gate()`）。支持 `init-manifest` 初始化空清单、零预设验证题维护与新技能创建；移除 2 开发 / 4 验证人为题数上限（保留 10 / 100 待审草稿防洪）；在 `maintenance` 中先跑当前修复题实现 fail-fast，支持干净业务级 `known_baseline_failures` 显式上报、全清单 `test` 防污染与发布锁内同技能全量回归防跳过复核。 | [双路径架构](#有界编辑专家条款与双路径发布) · [配置模板](../weyra.example.toml) · [V2 验收矩阵](../tests/test_skill_maintenance_v2.py) |
+| 12 月 8 日 · Textual TUI 可视化审批闭环 | 在不改动 SkillOpt / SkillDiff / `SkillValidationGate` 核心门禁算法的前提下，在单次优化器调用中扩展可选未受信任 `suggested_acceptance` 预填协议，在 `WeyraAppService` 新增独立资源隔离的验证调度、OCC 快照校验、严格权限一致性（仅 `acceptEdits` / `bypassPermissions`）与 6 个显式技能审阅接口，并在 Textual TUI 提供非阻塞学习建议卡片、`SkillReviewModal`（真实 Diff、预计验证范围、四选一互斥验收、回放重建表单）、可展开新旧技能逐题证据表与 `/skills` 待学习建议管理面板，同时完整保留既有 `weyra.skill_replay` CLI。 | [TUI 可视化审批闭环](#tui-可视化审批闭环) · [离线 TUI 演示](../weyra/demos.py) · [TUI 交互与端到端测试](../tests/test_skill_review_tui.py) |
 
 ### 新旧机制对照
 
@@ -104,6 +105,30 @@ flowchart TD
 
 遇到 `validation_development_overlap:<验证题 ID>/<开发题 ID>`、`test_development_overlap:<测试题 ID>/<开发题 ID>` 或 `test_validation_overlap:<测试题 ID>/<验证题 ID>` 时，可根据题号定位冲突并替换重复样本。判重比较去除首尾空白的任务文本与规范化路径下的输入文件内容，仅改变题号或文件路径写法仍会命中。 [选题与防重叠复核](../weyra/skill_judge.py)
 
+### TUI 可视化审批闭环
+
+在 Textual TUI（`weyra --project . --ui tui`）中，用户无需切出终端运行三条 CLI 命令，即可在聊天流内完成完整的人机协同审批闭环，同时保持与 `python -m weyra.skill_replay` 完全一致的安全边界与数据存储：
+
+1. **非阻塞建议提示**：后台维护生成待审草稿后，状态栏独立显示 `💡 待审技能: N`（不与前台 `generating` 或后台 `🧬 演化` 互相覆盖），主消息流挂载非阻塞的 `SkillSuggestionCard`（不抢占输入框焦点，不干扰高危工具 `ApprovalModal`）。
+2. **一屏通俗中文审阅（`SkillReviewModal`）**：点击 `[查看修改]` 或按 `F3` / `/skills` 打开待学习建议面板，弹窗展示：
+   - **为什么学习 & 将学习什么**：用户反馈、系统分析及真实红/绿 Unified Diff（新建技能直接展示正文；基线漂移时告警并禁止提交）；
+   - **预计验证范围（只读预览）**：复用 `SkillValidationGate.freeze_manifest()` / `resolve_plan()` 展示本次修复题、同技能历史回归题、独立验证题数量与 20,000 Token 隔离预算上限；
+   - **回放补充表单**：当原轮次 `replayable=False` 时，提供独立复现任务与动态增删输入文件表单（含“允许修改此文件”勾选，空列表映射 `files: {}`）；
+   - **四选一互斥验收标准**：`按要求检查（criteria）`、`检查固定文件答案（expected_artifacts）`、`检查 JSON 关键字段（expected_semantic_artifacts）`、`按综合要求检查（rubric）`；绝不暴露独立 `deterministic_only` 开关，防止静默跳过主观条件。优化器单次请求顺带提供的 `suggested_acceptance` 仅作“AI 建议，尚未确认”预填，绝不自动写入 Manifest；同时按与 `SkillValidationGate.__init__` 完全一致的语义前置检查全清单（含归档题与全局默认 `rubric`）是否需要 `[routes.skill_judge]`。
+3. **严格权限、OCC 与独立资源隔离**：仅 `acceptEdits` / `bypassPermissions` 允许确认学习、拒绝草稿或启动验证，`default` / `plan` / `dontAsk` 只读查看。提交时在 `approval_lock` 内原子校验打开弹窗时绑定的 `review_snapshot` 与实时基线。验证任务仅等待前台空闲事件 `_foreground_idle_event` 并按项目串行执行（不等待包含自身的全局 `activity`），获取锁后再次复核权限模式与会话代数；验证使用独立 `SessionStore`、独立 `Budget(maintenance_limit=20000)` 与冻结 Runtime 快照，绝不污染前台账本或关闭共享 Runtime。
+4. **真实验证报告与进程重启恢复**：验证期间状态栏展示 `⏳ 待验证` / `🧪 验证中`，完成后 `SkillValidationCard` 展示真实中文结论与可展开的**新旧技能逐题对照表**（区分 `当前修复`/`历史回归`/`独立改进`/`独立保护`，无独立验证题时明确显示“无独立验证题”，绝不泄露验证集答案或裁判原文）。进程重启后绝不伪造运行状态，而是基于持久化草稿与发布审计恢复为“上次技能验证未完成，可在技能面板继续验证”或“已发布”。
+
+可零成本离线运行全部 4 个 TUI 审批演示场景（复用 `_DemoWritingProvider` 与 `_DemoJudge`）：
+
+```bash
+python -m weyra.demos --tui-skill-review learn_success
+python -m weyra.demos --tui-skill-review user_reject
+python -m weyra.demos --tui-skill-review regression_blocked
+python -m weyra.demos --tui-skill-review reconstruct_replay
+# 一次性复现全部 4 个场景并导出 SVG 屏幕快照
+python -m weyra.demos --tui-skill-review all --capture-dir /tmp/weyra-tui-svgs
+```
+
 ### 离线 SkillDiff 先验识别
 
 ```bash
@@ -132,7 +157,7 @@ Weyra 的技能召回使用本地 BM25 及中文单字、相邻双字滑窗。BG
 
 **图 2.** *30 轮脚本演进中的专家条款保留与候选处置。* 在进入验证的 24 个候选上，旧版与候选共进行 96 次用例结果查询，缓存命中 46 次。确定性用例共调用裁判模型 0 次。 [套件与夹具](../benchmarks/reliability/run_suite.py)
 
-过渡版 `d5f5c86` 用自己的锚点和边界知识场景也达到了 100% 留存和一次有效晋升。12 月 7 日双路径重构后通过 **194 项本地测试**（含 19 项 V2 双路径专项验收）及 **6/6 类**故障注入。离线写作演示已升级为连续 3 轮运行时维护闭环（`1.0.0 → 1.0.1 → 1.0.2 → 1.0.3` 再回滚至 `1.0.4`），直接覆盖“验证集饱和后继续演进”与“突破原 2 道开发题上限”。 [基线验收汇总](project-evolution.md#当前基线验收汇总) · [V2 验收矩阵](../tests/test_skill_maintenance_v2.py) · [写作演示](../weyra/demos.py)
+过渡版 `d5f5c86` 用自己的锚点和边界知识场景也达到了 100% 留存和一次有效晋升。12 月 7 日双路径重构后通过 194 项本地测试，12 月 8 日补齐 TUI 可视化审批闭环与 4 场景离线演示后通过 **224 项本地测试**（含 19 项 V2 双路径验收与 30 项 Service/TUI/E2E 专项回归）及 **6/6 类**故障注入。离线写作演示已升级为连续 3 轮运行时维护闭环（`1.0.0 → 1.0.1 → 1.0.2 → 1.0.3` 再回滚至 `1.0.4`），直接覆盖“验证集饱和后继续演进”与“突破原 2 道开发题上限”。 [基线验收汇总](project-evolution.md#当前基线验收汇总) · [V2 验收矩阵](../tests/test_skill_maintenance_v2.py) · [写作演示](../weyra/demos.py)
 
 ### 2. 合成固定候选门禁对照（Experiment 1）
 
@@ -295,4 +320,4 @@ python -c 'from weyra.trace_audit import audit_session_db; print(audit_session_d
 当前实现仍明确存在以下未解决局限（刻意不自创无依据启发式算法掩盖）：
 - **长周期全量回归成本线性增长**：取消 2/4 题上限后，活跃回归题随使用持续累积，全量回归开销与题数线性相关，单次 `resume` 受 20,000 Token 预算上限保护（耗尽时 fail-closed 暂缓），长期治理依赖维护者按 `archived: true` 手工归档过时用例，后续需在有外部基准支撑的前提下引入抽样或分层回归策略。
 - **防泄漏查重基于精确与路径规范化指纹**：能够拦截同输入改题号、改相对路径或空白变体，但尚未引入语义改写去重。
-- **真实模型长程泛化尚未在公开基准完成实测**：本次交付的 194 项测试与 3 轮写作演示均为零 API 工程确定性验证；真实模型在多轮演进中的泛化效果仍需在冻结模型、任务与预算下通过外部公开基准（如 SkillLearnBench 配对评测）实测。
+- **真实模型长程泛化尚未在公开基准完成实测**：本次交付的 224 项测试、3 轮写作演示与 4 场景 TUI 离线演示均为零 API 工程确定性验证；真实模型在多轮演进中的泛化效果仍需在冻结模型、任务与预算下通过外部公开基准（如 SkillLearnBench 配对评测）实测。

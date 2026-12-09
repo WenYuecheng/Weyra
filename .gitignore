@@ -60,6 +60,7 @@
 /scripts/*
 !/scripts/verify_source.py
 !/scripts/capture_readme.py
+!/scripts/capture_skill_review_screenshots.py
 
 # Runtime source and explicitly shipped assets.
 /weyra/**/*

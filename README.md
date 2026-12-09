@@ -15,6 +15,7 @@ Weyra 把一轮 Agent 任务中的模型请求、工具操作、用户审批和�
 | 已验证的能力 | 结果 |
 | --- | --- |
 | **双路径维护与复跑** | 零 API 回归覆盖空清单初始化、零预设维护与新技能创建、fail-fast 当前修复、饱和验证集后连续 3 轮演进（`1.0.0 → 1.0.3` 及回滚 `1.0.4`）与全清单 `test` 防泄漏；审批后 `resume` 调用优化器 0 次。 |
+| **TUI 技能可视化审批** | 非阻塞学习建议卡片、红/绿 Diff 审阅弹窗、预计验证范围、四选一互斥验收与 AI 预填建议、回放重建表单、独立 Session/Budget 验证队列及可展开逐题对照表；通过 30 项 Service/TUI/E2E 零 API 回归与 4 场景离线演示，完整保留 CLI。 |
 | **技能级回归门禁** | 零 API 的 6 个合成场景中，旧门禁误晋升 3 次，技能级门禁误晋升 0 次。两组各晋升 1 次有效补丁。 |
 | **技能演进护栏** | 离线 30 轮脚本压测保留 **4/4 条专家条款**，拦截 **6 次**条款删除与 **23 次**退化或无增益提议，晋升 **1 次**有效补丁。确定性门禁产生 **0 次裁判请求**，复用 **46 条**验证结果。 |
 | **五语言编码修复** | GLM-5.3-Flash、最多两次提交，168 道最终有效配对题上 **122/168 对 110/168**，净增 **12 道**。首轮失败后的修复率为 **60.98% 对 50.41%**。 |
@@ -70,6 +71,7 @@ weyra --demo --project /tmp/weyra-cli-demo
 weyra --demo --ui tui --project /tmp/weyra-tui-demo
 weyra demo --scenario analysis --offline --project /tmp/weyra-analysis
 weyra demo --scenario writing --offline --project /tmp/weyra-writing
+python -m weyra.demos --tui-skill-review all --project /tmp/weyra-tui-review
 python -m examples.sdk_service
 ```
 
@@ -89,7 +91,7 @@ weyra "阅读项目并总结核心执行链路" --project .
 
 将技能放在 `.weyra/skills/<name>/SKILL.md` 或项目共享目录 `.agents/skills/<name>/SKILL.md`。在交互式 CLI 或 TUI 输入 `/report-writing 总结本次检查`，即可提交任务并加载技能。也可以在任务正文中包含 `/report-writing`。自动维护需要具备编辑权限的会话与项目内验证清单（可用 `python -m weyra.skill_replay init-manifest --project . --manifest .weyra/validation/evidence.json` 初始化空清单）。清单用例声明 `skill_id`、`role`、`split`；默认 `maintenance` 模式允许空验证集或饱和验证集下继续演进，要求当前修复题由失败转通过且全量历史回归与现有验证零退化，`optimization` 模式保留 SkillOpt 独立验证集严格分数提升门禁。
 
-用 `python -m weyra.skill_replay list --status pending` 查看待审反馈，用 `approve` 补充断言并登记为 `development`（原任务缺少可回放输入时附 `--reconstruction-json PATH`），审批后用相同草稿 ID 执行 `resume` 验证并发布（0 次优化器调用）。 [完整命令与清单示例](docs/skill-evolution.md#运行与复现) · [路由模板](weyra.example.toml) · [环境变量模板](.env.example)
+在 Textual TUI（`weyra --project . --ui tui`）中，后台暂存待审草稿后会在对话流中挂载非阻塞的“学习建议”卡片，并在顶部状态栏提示 `💡 待审技能: N`。点击“查看修改”或按 `F3` / `/skills` 打开技能面板即可一站式查看真实 Diff、预计验证范围、核对 AI 预填或手写四选一验收标准（不可自动回放时同步补充复现表单），确认后在独立会话与 20,000 Token 维护预算中自动验证并展示可展开的新旧技能逐题对照表。命令行批处理与离线维护继续完整保留 `python -m weyra.skill_replay list / approve / resume` 入口。 [TUI 可视化审批与 CLI 命令](docs/skill-evolution.md#tui-可视化审批闭环) · [路由模板](weyra.example.toml) · [环境变量模板](.env.example)
 
 可以独立运行 `python -m weyra.skilldiff_offline`，用 `main` 和显式 `skill_judge` 路由生成专家条款标注预览。缓存支持续跑。添加 `--apply` 后，先检查目标技能是否有可用的独立验收用例，再运行识别和发布验证。[命令与试点记录](docs/skill-evolution.md#离线-skilldiff-先验识别)
 
@@ -111,7 +113,7 @@ weyra "阅读项目并总结核心执行链路" --project .
 
 ## 实际运行截图
 
-截图来自 Textual 应用的离线运行，展示工作区读取、工具卡片、审批及会话持久化。
+截图来自 Textual 应用的离线运行，展示工作区读取、工具卡片、权限审批、会话持久化以及技能演化可视化审批闭环。
 
 ![Weyra Textual 主界面，含输入区、快捷键和状态栏](docs/screenshots/01-welcome.png)
 
@@ -128,7 +130,24 @@ weyra "阅读项目并总结核心执行链路" --project .
 
 </details>
 
-这些截图可用 `python scripts/capture_readme.py` 复现，需安装 `.[tui,screenshots]` 与 Playwright Chromium。
+<details>
+<summary>技能演化 TUI 可视化审批、回放重建、回归拦截与逐题对照报告</summary>
+
+![非阻塞技能学习建议卡片与状态栏待审提示](docs/screenshots/06-skill-suggestion.png)
+
+![技能学习审阅弹窗：红绿 Diff、预计验证范围与 AI 预填验收标准](docs/screenshots/07-skill-review-modal.png)
+
+![验证通过并原子发布：可展开的新旧技能逐题对照证据表](docs/screenshots/08-skill-validation-passed.png)
+
+![不可自动回放时的可视化回放重建表单](docs/screenshots/09-skill-reconstruct.png)
+
+![受保护回归用例未通过时门禁拦截并保留原技能](docs/screenshots/10-skill-regression-blocked.png)
+
+![F3 / /skills 技能目录与待学习建议分阶段管理面板](docs/screenshots/11-skills-pending-panel.png)
+
+</details>
+
+这些截图可用 `python scripts/capture_readme.py` 与 `python scripts/capture_skill_review_screenshots.py` 复现，需安装 `.[tui,screenshots]` 与 Playwright Chromium。
 
 ## 源码与许可
 
